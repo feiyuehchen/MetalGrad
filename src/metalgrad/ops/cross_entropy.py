@@ -224,4 +224,107 @@ def cross_entropy(logits: mx.array, labels: mx.array) -> mx.array:
     return _cross_entropy_inner(logits, labels)
 
 
-__all__ = ["cross_entropy"]
+# ─── Per-token variant (unreduced) ──────────────────────────────────────────
+#
+# Same fused forward as cross_entropy, but returns (N,) per-row losses
+# instead of a scalar mean. Backward receives (N,) upstream gradient.
+
+_CE_BWD_PER_TOKEN_SRC = """
+    uint row = thread_position_in_grid.y;
+    uint lane = thread_position_in_threadgroup.x;
+    if (row >= N_ROWS) return;
+
+    uint row_off = row * (uint)V;
+    int label_idx = labels[row];
+    float upstream = float(gy[row]);
+
+    // Pass 1: max.
+    float lane_max = -INFINITY;
+    for (uint i = lane; i < (uint)V; i += 32u) {
+        float v = float(logits[row_off + i]);
+        lane_max = max(lane_max, v);
+    }
+    float row_max = simd_max(lane_max);
+
+    // Pass 2: sum_exp.
+    float lane_sum = 0.0f;
+    for (uint i = lane; i < (uint)V; i += 32u) {
+        float v = float(logits[row_off + i]);
+        lane_sum += exp(v - row_max);
+    }
+    float row_sum_exp = simd_sum(lane_sum);
+    float inv_sum = 1.0f / row_sum_exp;
+
+    // Pass 3: write grad = (softmax - one_hot) * upstream_per_row.
+    for (uint i = lane; i < (uint)V; i += 32u) {
+        float v = float(logits[row_off + i]);
+        float sm = exp(v - row_max) * inv_sum;
+        float indicator = ((int)i == label_idx) ? 1.0f : 0.0f;
+        grad[row_off + i] = T((sm - indicator) * upstream);
+    }
+"""
+
+_ce_bwd_pt_kernels: dict = {}
+
+
+def _get_ce_bwd_pt_kernel(dtype):
+    k = _ce_bwd_pt_kernels.get(dtype)
+    if k is None:
+        k = mx.fast.metal_kernel(
+            name=f"metalgrad_cross_entropy_bwd_pt_{str(dtype).split('.')[-1]}",
+            input_names=["logits", "labels", "gy"],
+            output_names=["grad"],
+            source=_CE_BWD_PER_TOKEN_SRC,
+        )
+        _ce_bwd_pt_kernels[dtype] = k
+    return k
+
+
+def _cross_entropy_grad_per_token(logits: mx.array, labels: mx.array,
+                                   gy: mx.array) -> mx.array:
+    N, V = logits.shape
+    kernel = _get_ce_bwd_pt_kernel(logits.dtype)
+    (grad,) = kernel(
+        inputs=[logits, labels, gy],
+        template=[("V", V), ("N_ROWS", N), ("T", logits.dtype)],
+        grid=(32, N, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(N, V)],
+        output_dtypes=[logits.dtype],
+    )
+    return grad
+
+
+@differentiable
+def _cross_entropy_per_token_inner(logits, labels):
+    return _cross_entropy_per_row_fast(logits, labels)
+
+
+@_cross_entropy_per_token_inner.vjp
+def _cross_entropy_per_token_vjp(primals, cotangent, output):
+    logits, labels = primals
+    gy = cotangent
+    gx = _cross_entropy_grad_per_token(logits, labels, gy)
+    return gx, None
+
+
+def cross_entropy_per_token(logits: mx.array, labels: mx.array) -> mx.array:
+    """Fused softmax cross-entropy — per-token (unreduced).
+
+    Same fused Metal kernel as ``cross_entropy`` but returns ``(N,)``
+    per-row losses instead of the scalar mean.  Needed by DPO / PPO
+    which compute per-sequence log-probabilities.
+
+    Args:
+      logits: (N, V) float. Class scores; need not be normalised.
+      labels: (N,) int32 — class index per row.
+
+    Returns: (N,) per-row losses (positive; negate to get log-probs).
+    """
+    if logits.ndim != 2 or labels.ndim != 1:
+        raise ValueError(f"expected logits (N,V) and labels (N,); got "
+                         f"logits.shape={logits.shape}, labels.shape={labels.shape}")
+    return _cross_entropy_per_token_inner(logits, labels)
+
+
+__all__ = ["cross_entropy", "cross_entropy_per_token"]

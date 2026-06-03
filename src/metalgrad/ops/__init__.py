@@ -19,9 +19,9 @@ from metalgrad.ops.conv2d import conv2d
 from metalgrad.ops.depthwise_conv2d import depthwise_conv2d
 from metalgrad.ops.layer_norm import layer_norm
 from metalgrad.ops.attention import attention
-from metalgrad.ops.activations import swiglu, geglu, squared_relu
+from metalgrad.ops.activations import swiglu, geglu, squared_relu, log_sigmoid
 from metalgrad.ops.swiglu_ffn import swiglu_ffn, swiglu_ffn_unfused, stack_gate_up
-from metalgrad.ops.cross_entropy import cross_entropy
+from metalgrad.ops.cross_entropy import cross_entropy, cross_entropy_per_token
 from metalgrad.ops.mse import mse
 from metalgrad.ops.kl_div import kl_div_logits
 from metalgrad.ops.rope import (
@@ -42,9 +42,9 @@ __all__ = [
     "conv1d", "conv2d", "depthwise_conv2d",
     "layer_norm",
     "attention",
-    "swiglu", "geglu", "squared_relu",
+    "swiglu", "geglu", "squared_relu", "log_sigmoid",
     "swiglu_ffn", "swiglu_ffn_unfused", "stack_gate_up",
-    "cross_entropy", "mse", "kl_div_logits",
+    "cross_entropy", "cross_entropy_per_token", "mse", "kl_div_logits",
     "rope_freqs_standard", "rope_freqs_linear_pi", "rope_freqs_ntk_aware",
     "rope_freqs_yarn", "rope_freqs_llama3",
     "rope_standard", "rope_linear_pi", "rope_ntk_aware",
