@@ -125,4 +125,32 @@ def squared_relu(x: mx.array) -> mx.array:
     return _squared_relu_inner(x)
 
 
-__all__ = ["swiglu", "geglu", "squared_relu"]
+# ─── Log-sigmoid ────────────────────────────────────────────────────────────
+
+@mx.compile
+def _log_sigmoid_fused(x):
+    # log(sigmoid(x)) = x - softplus(x) = -softplus(-x)
+    # Numerically stable: avoids exp overflow for large positive x.
+    return -mx.logaddexp(mx.zeros_like(x), -x)
+
+
+@differentiable
+def _log_sigmoid_inner(x):
+    return _log_sigmoid_fused(x)
+
+
+@_log_sigmoid_inner.vjp
+def _log_sigmoid_vjp(primals, cotangent, output):
+    x = primals if isinstance(primals, mx.array) else primals[0]
+    gy = cotangent
+    # d/dx log(sigmoid(x)) = 1 - sigmoid(x) = sigmoid(-x)
+    return gy * mx.sigmoid(-x)
+
+
+def log_sigmoid(x: mx.array) -> mx.array:
+    """Numerically stable log-sigmoid: log(sigmoid(x)) = -softplus(-x).
+    Used in DPO loss computation."""
+    return _log_sigmoid_inner(x)
+
+
+__all__ = ["swiglu", "geglu", "squared_relu", "log_sigmoid"]

@@ -17,6 +17,14 @@ dependencies = [
     "tabulate>=0.9.0",
 ]
 
+[project.optional-dependencies]
+finetune = [
+    "safetensors>=0.4",
+    "tokenizers>=0.15",
+    "datasets>=2.16",
+    "huggingface-hub>=0.20",
+]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
@@ -30,3 +38,4 @@ package = true
 [tool.hatch.build.targets.wheel.force-include]
 "src/metalgrad/ops" = "metalgrad/ops"
 "src/metalgrad/testing" = "metalgrad/testing"
+"src/metalgrad/finetune" = "metalgrad/finetune"

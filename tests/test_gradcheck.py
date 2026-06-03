@@ -16,7 +16,8 @@ import numpy as np
 
 from metalgrad.ops import (
     matmul, rms_norm, conv1d, conv2d, depthwise_conv2d, layer_norm, attention,
-    swiglu, geglu, squared_relu, cross_entropy, mse, kl_div_logits,
+    swiglu, geglu, squared_relu, log_sigmoid,
+    cross_entropy, cross_entropy_per_token, mse, kl_div_logits,
     rope_standard, rope_llama3, rope_yarn,
     adaln,
     group_norm, l1_loss, smooth_l1_loss, cosine_loss, l2_normalize, sinusoidal_pe,
@@ -567,6 +568,84 @@ def test_l2_normalize_unit_norm():
     assert all(abs(float(n) - 1.0) < 1e-5 for n in norms.flatten().tolist())
 
 
+# ─── cross_entropy_per_token ─────────────────────────────────────────────────
+
+def test_cross_entropy_per_token_value_vs_ref():
+    N, V = 32, 128
+    rng = np.random.default_rng(90)
+    logits = mx.array((rng.standard_normal((N, V)) * 0.5).astype(np.float32))
+    labels = mx.array(rng.integers(0, V, N).astype(np.int32))
+
+    def ref(l, lb):
+        lse = mx.logsumexp(l, axis=-1)
+        lab = mx.take_along_axis(l, lb[:, None], axis=-1).squeeze(-1)
+        return lse - lab
+
+    v_ours = cross_entropy_per_token(logits, labels)
+    v_ref = ref(logits, labels)
+    mx.eval(v_ours, v_ref)
+    assert v_ours.shape == (N,), f"expected (N,), got {v_ours.shape}"
+    rel = float(mx.abs(v_ours - v_ref).max()) / max(float(mx.abs(v_ref).max()), 1e-9)
+    assert rel < 1e-5, f"per_token value rel err {rel:.2e}"
+
+
+def test_cross_entropy_per_token_grad_vs_ref():
+    N, V = 32, 256
+    rng = np.random.default_rng(91)
+    logits = mx.array((rng.standard_normal((N, V)) * 0.5).astype(np.float32))
+    labels = mx.array(rng.integers(0, V, N).astype(np.int32))
+
+    def ref(l, lb):
+        lse = mx.logsumexp(l, axis=-1)
+        lab = mx.take_along_axis(l, lb[:, None], axis=-1).squeeze(-1)
+        return mx.sum(lse - lab)
+
+    g_o = mx.grad(lambda l: mx.sum(cross_entropy_per_token(l, labels)))(logits)
+    g_r = mx.grad(lambda l: ref(l, labels))(logits)
+    mx.eval(g_o, g_r)
+    rel = float(mx.abs(g_o - g_r).max()) / max(float(mx.abs(g_r).max()), 1e-9)
+    assert rel < 1e-5, f"per_token grad rel err {rel:.2e}"
+
+
+def test_cross_entropy_per_token_gradcheck():
+    N, V = 4, 16
+    rng = np.random.default_rng(92)
+    logits = mx.array((rng.standard_normal((N, V)) * 0.3).astype(np.float32))
+    labels = mx.array(rng.integers(0, V, N).astype(np.int32))
+    gradcheck(
+        lambda l: mx.sum(cross_entropy_per_token(l, labels)),
+        [logits], argnums=(0,), rtol=5e-2, atol=1e-2, sample=32,
+    )
+
+
+# ─── log_sigmoid ────────────────────────────────────────────────────────────
+
+def test_log_sigmoid_value_vs_ref():
+    x = _arr(4, 16, seed=93)
+    v_ours = log_sigmoid(x)
+    v_ref = mx.log(mx.sigmoid(x))
+    mx.eval(v_ours, v_ref)
+    rel = float(mx.abs(v_ours - v_ref).max()) / max(float(mx.abs(v_ref).max()), 1e-9)
+    assert rel < 1e-5, f"log_sigmoid value rel err {rel:.2e}"
+
+
+def test_log_sigmoid_grad_vs_ref():
+    x = _arr(8, 32, seed=94)
+    g_o = mx.grad(lambda x: mx.sum(log_sigmoid(x)))(x)
+    g_r = mx.grad(lambda x: mx.sum(mx.log(mx.sigmoid(x))))(x)
+    mx.eval(g_o, g_r)
+    rel = float(mx.abs(g_o - g_r).max()) / max(float(mx.abs(g_r).max()), 1e-9)
+    assert rel < 1e-5, f"log_sigmoid grad rel err {rel:.2e}"
+
+
+def test_log_sigmoid_gradcheck():
+    x = _arr(4, 16, seed=95)
+    gradcheck(
+        lambda x: mx.sum(log_sigmoid(x)),
+        [x], argnums=(0,), rtol=5e-2, atol=1e-2, sample=32,
+    )
+
+
 def test_sinusoidal_pe_shape_and_values():
     pe = sinusoidal_pe(64, 32)
     mx.eval(pe)
@@ -614,5 +693,11 @@ if __name__ == "__main__":
     test_smooth_l1_grad_runs()
     test_cosine_loss_grad_runs()
     test_l2_normalize_unit_norm()
+    test_cross_entropy_per_token_value_vs_ref()
+    test_cross_entropy_per_token_grad_vs_ref()
+    test_cross_entropy_per_token_gradcheck()
+    test_log_sigmoid_value_vs_ref()
+    test_log_sigmoid_grad_vs_ref()
+    test_log_sigmoid_gradcheck()
     test_sinusoidal_pe_shape_and_values()
     print("ALL PASS")
