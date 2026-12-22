@@ -7,6 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
+A review of v0.1 against MLX's own fused ops, and the features that
+followed from it. Numbers: Apple M3 Pro, 18 GB, macOS 15.8.5, mlx 0.31.2,
+mains power, FP32 (`scripts/bench_vs_mlx_fast.py`).
+
+### Added
+- `differentiable(reference=..., argnums=...)`: derive the backward from an
+  implementation of the same function in mx ops (`mx.vjp`), instead of
+  writing `.vjp` by hand
+- `metalgrad.testing.vjp_check(op, reference, inputs)`: outputs and
+  gradients against an mx reference under a random cotangent
+- `cross_entropy` / `cross_entropy_per_token`: `ignore_index`,
+  `label_smoothing`, `reduction` ("mean" / "sum" / "none"), `(..., V)`
+  logits with `(...)` labels of any integer dtype. Forward + backward
+  1.9–2.5x over `mlx.nn.losses.cross_entropy` at `(1024, 32000)`
+- `rms_norm(..., impl=)` / `layer_norm(..., impl=)`: `"fast"` (default,
+  `mx.fast.*`) or `"metal"` (the v0.1 kernels); `layer_norm` accepts
+  `weight=None, bias=None` on the fast path
+- `metalgrad.finetune`: QLoRA (int4 / int8) with SFT, DPO and PPO trainers
+  and `scripts/finetune_{sft,dpo,ppo}.py`
+- `CausalLM.gradient_checkpointing` (`mx.checkpoint` per block), driven by
+  `SFTConfig.gradient_checkpointing`: identical gradients; peak memory
+  981–1069 MB → 683–702 MB and step 76 → 96 ms on a 12-layer toy model
+- `finetune.data.IGNORE_INDEX`; `batch_iterator` pads label keys with it
+- `scripts/bench_vs_mlx_fast.py`: every op against the best MLX formulation
+- Tests: 82 (from 44) under `pytest`; new files for the cross-entropy
+  options, `differentiable(reference=)` / norm paths / half precision, and
+  the fine-tuning stack on a random 2-layer model
+- `LICENSE` (MIT, as the README already stated)
+
+### Changed
+- `rms_norm` and `layer_norm` now call `mx.fast.rms_norm` /
+  `mx.fast.layer_norm`. The Metal kernels were at 0.85–0.95x of those on
+  the forward and 0.29–0.38x on forward + backward; the v0.1 speedups
+  (2.6–6.8x) were measured against an unfused mx chain only
+- `group_norm` and `adaln`: backward through `mx.fast.layer_norm`'s native
+  VJP; forward + backward 2.2x / 2.7x faster than v0.1, at parity with the
+  best mx composition, forward still 2.2x / 1.8x ahead of it. Shapes the
+  kernel does not take use the `mx.fast.layer_norm` formulation
+- Cross-entropy losses are float32 for FP16 / BF16 logits (gradients keep
+  the logits dtype)
+- Runtime dependencies are `mlx` and `numpy` only. `torch`, `pandas`,
+  `tabulate` and `pyobjc*` were never imported and are gone;
+  `transformers`, `datasets`, `huggingface-hub` moved to the `finetune`
+  extra (`uv sync --extra finetune`)
+- `finetune.models.load_model` looks for the hub cache in `HF_HUB_CACHE`,
+  then `HF_HOME/hub`, then `~/.cache/huggingface/hub`
+
+### Fixed
+- `cross_entropy` with a label outside `[0, V)` read the logits buffer out
+  of bounds; such a row now has loss 0 and gradient 0
+- SFT masked label id 0 as padding, dropping real tokens with id 0 from the
+  loss; padding is now `IGNORE_INDEX`
+- DPO log-probs in a padded batch included the padded positions
+- PPO: the value head received no gradient; `eos_token_id` was hardcoded
+- SFT: gradient accumulation kept only the last micro-batch's gradients
+- DPO: labels were shifted twice
+- LoRA adapters were FP32 on a half-precision base (promoting the whole
+  forward); `load_lora` failed under strict loading; `save_lora` failed
+  when the target directory did not exist
+- `estimate_training_memory_mb` applied the quantization discount twice
+- `ModelConfig`: an explicit `head_dim` in `config.json` was ignored; Qwen2
+  q/k/v projections had no bias
+- `differentiable(reference=)` keeps the slot of an integer-array argument
+  (MLX drops `None` gradients and re-aligns the rest; documented in
+  `differentiable.py` and the README)
+
 ## [0.1.0] - 2026-06-03
 
 First SemVer-compliant release. Consolidates the 0.0.x development series
@@ -56,5 +124,6 @@ documented here for historical reference.
 | `98267dc` | v0.0.8 | dtype-agnostic kernels — FP32 / FP16 / BF16 |
 | `7656ea6` | v0.0.9 | group_norm, l1_loss, smooth_l1_loss, cosine_loss, l2_normalize, sinusoidal_pe |
 
-[Unreleased]: https://github.com/feiyuehchen/MetalGrad/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/feiyuehchen/MetalGrad/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/feiyuehchen/MetalGrad/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/feiyuehchen/MetalGrad/releases/tag/v0.1.0

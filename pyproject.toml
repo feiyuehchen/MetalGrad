@@ -1,6 +1,6 @@
 [project]
 name = "metalgrad"
-version = "0.1.0"
+version = "0.2.0"
 description = "Differentiable Metal kernels for Apple Silicon — train with custom kernels via mx.custom_vjp"
 authors = [
     { name = "feiyuehchen", email = "feiyuehchen@gmail.com" }
@@ -9,24 +9,24 @@ requires-python = ">=3.11"
 dependencies = [
     "mlx>=0.31.0",
     "numpy>=2.0",
-    "torch>=2.11.0",
-    "pyobjc-framework-metal>=12.1",
-    "pyobjc-framework-metalperformanceshaders>=12.1",
-    "pyobjc>=12.1",
-    "pandas>=2.0",
-    "tabulate>=0.9.0",
-    "huggingface-hub>=1.17.0",
-    "transformers>=5.10.1",
-    "datasets>=4.8.5",
 ]
 
 [project.optional-dependencies]
+# Tokenizers and datasets for scripts/finetune_*.py. The trainers in
+# metalgrad.finetune themselves need only mlx (weights load through mx.load).
 finetune = [
-    "safetensors>=0.4",
-    "tokenizers>=0.15",
-    "datasets>=2.16",
-    "huggingface-hub>=0.20",
+    "transformers>=5.10.1",
+    "datasets>=4.8.5",
+    "huggingface-hub>=1.17.0",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [build-system]
 requires = ["hatchling"]

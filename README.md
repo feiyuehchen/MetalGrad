@@ -32,9 +32,29 @@ gx, gw = mx.grad(loss, argnums=(0, 1))(x, w)        # works
 ```
 
 The forward stays fast (custom Metal). The backward stays correct
-(plain mx ops, can be slower than the forward — that's fine for
-training). You ship one op that works in both inference and training
+(plain mx ops). You ship one op that works in both inference and training
 without losing autograd.
+
+If the op also has a plain-mx implementation, the backward can be derived
+from it instead of written by hand:
+
+```python
+@differentiable(reference=my_op_mx)      # backward = mx.vjp of my_op_mx
+def my_op(x, w):
+    return _my_metal_kernel(x, w)
+```
+
+Only the gradient graph of `my_op_mx` is evaluated in the backward, not its
+output. `group_norm` and `adaln` are built this way: Metal forward, backward
+through `mx.fast.layer_norm`'s native VJP.
+
+**One MLX rule to know when writing `.vjp` by hand.** MLX drops `None`
+entries from the returned gradients and matches the rest to the *array*
+arguments in order. `None` is safe for a Python scalar and for trailing
+array arguments (integer labels passed last). For an array argument that is
+followed by one with a gradient, return `mx.zeros_like(arg)`: with `None`
+the later gradients land on the wrong argument and nothing raises.
+`differentiable(reference=...)` does this for you.
 
 ## Pre-built ops
 
@@ -64,19 +84,19 @@ from metalgrad.ops import (
 
 | op | Forward | Backward | Technique |
 |---|---:|---:|---|
-| **`rms_norm`** | **2.6–3.8×** | 1.00× | TG-cooperative `simd_sum`, register-tiled, `mx.compile`-fused backward |
-| **`layer_norm`** | **3.0–6.8×** | **1.15×** | same forward pattern + canonical fused backward (`(1/C)·inv·(C·gn − Σgn − ñ·Σgn·ñ)`) |
+| `rms_norm` | 1.0× | 1.0× | re-export of `mx.fast.rms_norm` since v0.2 (see [Against MLX's own fused ops](#against-mlxs-own-fused-ops)). `impl="metal"` selects the kernel: 2.6–3.8× over an unfused mx chain, but 0.86–0.95× of `mx.fast.rms_norm` forward and 0.35× forward + backward |
+| `layer_norm` | 1.0× | 1.0× | re-export of `mx.fast.layer_norm` since v0.2. `impl="metal"` selects the kernel: 3.0–6.8× over an unfused mx chain, 0.85–0.94× of `mx.fast.layer_norm` forward and 0.29× forward + backward |
 | **`swiglu`** | **2.33×** | — | `mx.compile`-fused `silu(a) * b` |
 | **`geglu`** | **6.51×** | — | `mx.compile`-fused `gelu(a) * b` (large because GELU itself fuses many subexprs) |
 | **`squared_relu`** | **1.76×** | — | `mx.compile`-fused `max(x, 0)²` |
-| **`cross_entropy`** | 0.65×‡ | **1.76×** | one-pass online softmax (Welford-style) forward + streaming fused-grad backward; **fwd + bwd combined 1.88×** |
+| **`cross_entropy`** | 0.65×‡ | **1.76×** | one-pass online softmax (Welford-style) forward + streaming fused-grad backward; **fwd + bwd combined 1.88×** (2.13× against `mlx.nn.losses.cross_entropy`). Options since v0.2: `ignore_index`, `label_smoothing`, `reduction`, `(..., V)` logits |
 | **`kl_div_logits`** | **3.35×** | (combined fwd+bwd **3.39×**) | two parallel online-softmax passes (pred & target) in one kernel + streaming fused-grad backward writing `(softmax(pred) − softmax(target))/N` directly |
 | **`mse`** | parity | parity | `mx.compile`-fused `mean((p − t)²)` with closed-form `2(p − t)/N` VJP — useful as named API for regression / diffusion training |
-| **`adaln`** | **1.8–6.0×** | (via `mx.vjp`) | affineless LayerNorm + `(1 + scale[batch, c]) · norm + shift[batch, c]` — DiT / FCDM block's per-batch modulation. Win grows with model size: DiT-XL `(B=4, T=1024, C=1152)` hits 5.95× |
+| **`adaln`** | **1.8–6.0×** (1.8–2.2× over `mx.fast.layer_norm` + modulation) | parity with the mx.fast composition | affineless LayerNorm + `(1 + scale[batch, c]) · norm + shift[batch, c]` — DiT / FCDM block's per-batch modulation. Win grows with model size: DiT-XL `(B=4, T=1024, C=1152)` hits 5.95× over the unfused chain. Backward since v0.2: `mx.vjp` through `mx.fast.layer_norm`; forward + backward measured 2.7× faster than v0.1 at `(4,1024,1152)` |
 | **`adamw_step`** | **3.80×** (per-tensor) | — (no VJP; optimizer kernel) | fused AdamW: `(param, grad, m, v) → (new_param, new_m, new_v)` in one pass. Every training step uses this |
 | `ema_update` | parity | — | `α · ema + (1 − α) · param`. `mx.compile` already fuses; shipped as named API |
 | `clip_grad_norm` | (small bench win) | — | global L2 norm over a list of grad tensors + scale. One pass per grad tensor |
-| **`group_norm`** | **1.3-4.0×** | (via `mx.vjp`) | TG-cooperative reduction over `C/num_groups` channels per (B, T) row. Used by HuBERT / WavLM / data2vec feature extractors. Requires `C/num_groups` divisible by 32 (fallback to mx otherwise) |
+| **`group_norm`** | **1.3-4.0×** (2.2–3.3× over `mx.fast.layer_norm` on the grouped view) | parity with the mx.fast composition | TG-cooperative reduction over `C/num_groups` channels per (B, T) row. Used by HuBERT / WavLM / data2vec feature extractors. Kernel needs `C/num_groups` divisible by 32; other shapes use `mx.fast.layer_norm` on the grouped view. Backward since v0.2: `mx.vjp` through that formulation; forward + backward measured 2.2× faster than v0.1 at `(4,512,1024)` |
 | **`l1_loss`** | **1.48×** | 0.99× | `mean(|p − t|)`, mx.compile-fused fwd; mx native autograd for bwd |
 | `smooth_l1_loss` β=1 | 1.01× | 0.98× | Huber loss with quadratic region — parity (mx.where chain is already optimal) |
 | **`smooth_l1_loss` β=0** | **1.23×** | — | data2vec's `loss_beta=0` default (= `0.5·MSE`). mx.compile fuses |
@@ -91,6 +111,52 @@ Benched on M3 Pro, FP32. Norm ops at `(4, 512, 1024)`; activations at
 `(4, 512, 2048)`; losses at `(N=1024, V=32000)`. Every op passes
 `gradcheck` with `rel_err < 1e-5` (or `1e-4` for compound losses) vs
 the mx reference VJP.
+
+**What the baseline is.** Unless a cell says otherwise, the speedups above
+are against an *unfused chain of mx ops* (`scripts/bench_ops.py`, measured
+for v0.1). For the norms and cross-entropy MLX has something better than
+that chain, and the next section measures against it.
+
+### Against MLX's own fused ops
+
+MLX ships `mx.fast.rms_norm` and `mx.fast.layer_norm` (fused, with native
+backwards) and `mlx.nn.losses.cross_entropy`. `scripts/bench_vs_mlx_fast.py`
+compares each metalgrad op with the best MLX formulation. Apple M3 Pro,
+18 GB, macOS 15.8.5, mlx 0.31.2, mains power, FP32, min of 8 runs, in µs
+(ratio > 1 means metalgrad is faster):
+
+| case | metalgrad | MLX best | ratio |
+|---|---:|---:|---:|
+| `rms_norm(impl="metal")` fwd `(4,512,1024)` | 328 | 282 | 0.86× |
+| `rms_norm(impl="metal")` fwd + bwd | 2291 | 808 | 0.35× |
+| `layer_norm(impl="metal")` fwd `(4,512,1024)` | 284 | 241 | 0.85× |
+| `layer_norm(impl="metal")` fwd + bwd | 2870 | 846 | 0.29× |
+| `group_norm` G=8 fwd `(4,512,1024)` | 291 | 639 | **2.20×** |
+| `group_norm` G=8 fwd + bwd | 1703 | 1686 | 0.99× |
+| `adaln` fwd `(4,512,1024)` | 366 | 643 | **1.76×** |
+| `adaln` fwd + bwd | 2026 | 1854 | 0.92× |
+| `cross_entropy` fwd `(1024,32000)` | 1344 | 1291 | 0.96× |
+| `cross_entropy` fwd + bwd | 4499 | 9598 | **2.13×** |
+| `cross_entropy` `label_smoothing=0.1` fwd + bwd | 4567 | 11196 | **2.45×** |
+| `cross_entropy` `ignore_index` fwd + bwd | 4764 | 9202 | **1.93×** |
+| `cross_entropy` `ignore_index` + smoothing fwd + bwd | 4601 | 11665 | **2.54×** |
+
+What follows from it:
+
+- **RMSNorm / LayerNorm**: the Metal kernels do not beat `mx.fast.*`
+  forward, and their `mx.compile` backward is about 3× slower than the
+  native one. So since v0.2 `rms_norm` and `layer_norm` call `mx.fast.*`,
+  by the design principle below; the kernels stay behind `impl="metal"` as
+  the worked example of the pattern.
+- **GroupNorm / AdaLN**: MLX has no fused version, the kernel forward wins
+  (2.2× and 1.8× here), and the backward now goes through
+  `mx.fast.layer_norm`'s VJP, so training cost equals the best mx
+  composition (within the ±10 % run-to-run spread of this bench) while
+  inference and evaluation keep the forward win.
+- **Cross-entropy**: forward is at the bandwidth limit either way; the
+  streaming backward is where the 1.9–2.5× comes from. The win needs an
+  LM-sized problem: at `(256, 8000)` the same bench shows parity
+  (0.8–1.2×).
 
 ‡ The forward for cross_entropy is one pass over `logits`, which is
 exactly what `mx.logsumexp` does. There's no bandwidth left to take.
@@ -107,6 +173,11 @@ without any forward gain, so we don't.
 
 Each fast op uses one or more of the following techniques, all chosen
 so the result still participates in `mx.grad`.
+
+(Techniques 1, 2 and 6 describe the norm kernels. For RMSNorm / LayerNorm
+they are what `impl="metal"` runs; the default path is `mx.fast.*`, which
+applies the same ideas inside MLX. GroupNorm and AdaLN use 1 and 2 in
+their default forward.)
 
 **1. Threadgroup-cooperative SIMD reductions.** A norm op (RMSNorm,
 LayerNorm) reads every element of a row, computes a sum, and writes a
@@ -171,9 +242,11 @@ loads doesn't help.
 
 ## Scaling
 
-Speedups widen with workload size, because mx's intermediate-tensor
-multi-pass cost grows linearly while our single-read single-write
-fused kernel stays constant. From `scripts/bench_scaling.py`:
+Speedups over the unfused mx chain widen with workload size, because the
+chain's intermediate-tensor multi-pass cost grows linearly while a
+single-read single-write fused kernel stays constant. From
+`scripts/bench_scaling.py`, for the `impl="metal"` kernels (`mx.fast.*`
+is a fused kernel too, and as fast or faster: table above):
 
 | shape | data | `rms_norm` | `layer_norm` |
 |---|---:|---:|---:|
@@ -230,6 +303,59 @@ under `mx.grad` for training (MLX otherwise raises `Primitive::vjp Not
 implemented for CustomKernel` on a raw custom kernel), plus the curated bundle
 of these known kernels as a training-ready op set for Apple Silicon.
 
+## Cross-entropy options
+
+```python
+from metalgrad.ops import cross_entropy, cross_entropy_per_token
+
+loss = cross_entropy(logits, labels)                      # (..., V) logits, (...) int labels
+loss = cross_entropy(logits, labels, ignore_index=-100)   # padding: no loss, no gradient,
+                                                          # not in the mean's denominator
+loss = cross_entropy(logits, labels, label_smoothing=0.1)
+per  = cross_entropy(logits, labels, reduction="none")    # or "sum"
+nll  = cross_entropy_per_token(logits, labels, ignore_index=pad_id)   # (B, T) for DPO / PPO
+```
+
+- `label_smoothing` has the `mlx.nn.losses.cross_entropy` /
+  `torch.nn.CrossEntropyLoss` definition; the sum over the row it needs is
+  accumulated in the same single pass as the online softmax.
+- `ignore_index` may be negative (`-100`) or a real token id (the pad id).
+  With every position ignored the mean is 0, not NaN.
+- A label outside `[0, V)` never indexes the logits buffer: that row gets
+  loss 0 and gradient 0. v0.1 read past the end of the row in this case.
+- The loss is float32 whatever the logits dtype, so a sum over a long
+  FP16 / BF16 sequence cannot saturate; the gradient keeps the logits dtype.
+
+## Fine-tuning small LLMs (`metalgrad.finetune`)
+
+QLoRA (int4 / int8 base, LoRA adapters) with three trainers built on the
+ops above, for Llama / Qwen2-style causal LMs (GQA + RoPE + SwiGLU +
+RMSNorm):
+
+```bash
+uv sync --extra finetune          # tokenizers + datasets, for the scripts only
+uv run python scripts/finetune_sft.py --model <hf-id-or-path> --dataset tatsu-lab/alpaca --bits 4
+uv run python scripts/finetune_dpo.py --model <hf-id-or-path> --dataset <preference-set>
+uv run python scripts/finetune_ppo.py --model <hf-id-or-path>      # pipeline check, heuristic reward
+```
+
+| piece | what it does |
+|---|---|
+| `finetune.models.load_model` | reads a local directory or the Hugging Face hub cache (`HF_HUB_CACHE`, `HF_HOME/hub`, then `~/.cache/huggingface/hub`); never downloads |
+| `finetune.lora` | `apply_lora`, `save_lora`, `load_lora`, `merge_lora`; adapters take the base layer's compute dtype |
+| `finetune.sft.train_sft` | next-token loss with `cross_entropy(ignore_index=IGNORE_INDEX)`, gradient accumulation, cosine schedule |
+| `finetune.dpo.train_dpo` | DPO on per-sequence log-probs from `cross_entropy_per_token`; reference log-probs precomputed once |
+| `finetune.ppo.train_ppo` | PPO-clip with a value head on the trunk's hidden states |
+| `CausalLM.gradient_checkpointing` | each block under `mx.checkpoint`: identical gradients; on a 12-layer toy model (hidden 256, B=2, T=512, LoRA r=8, M3 Pro) peak memory 981–1069 MB → 683–702 MB, step 76 → 96 ms |
+
+Padding: `batch_iterator` pads label keys with `IGNORE_INDEX` (−100) and
+every loss ignores it, so a sequence scores the same alone and in a padded
+batch, and token id 0 is an ordinary token.
+
+The trainers are covered by `tests/test_finetune.py` on a random-weight
+2-layer model (no download). They have not been run end to end on a
+downloaded checkpoint in this repo's test suite.
+
 ## Higher-level convenience APIs
 
 - **`swiglu_ffn(x, W_gate_up, W_down, ...)`** — Llama-style SwiGLU FFN
@@ -263,37 +389,52 @@ You can also call the frequency builders directly
 
 ## Testing
 
-Every op has a `gradcheck` test:
+Two checkers ship in `metalgrad.testing`:
 
 ```python
-from metalgrad.testing import gradcheck
+from metalgrad.testing import gradcheck, vjp_check
+
+# finite differences against autograd
 gradcheck(lambda x, w: mx.sum(my_op(x, w) ** 2), [x, w], rtol=5e-2)
+
+# outputs and gradients against an mx-only reference, under a random
+# cotangent; exact to FP32 rounding, and usable in FP16 / BF16 where a
+# finite difference is noise
+vjp_check(my_op, my_op_mx, [x, w], rtol=1e-5)
 ```
 
-The 34 tests in `tests/test_gradcheck.py` cover both finite-difference
-checks (against autograd) and direct VJP-vs-reference checks (against
-`mx.grad` of an mx-only reference forward, requiring FP32 bit-precise
-agreement at `rel_err < 1e-5`).
+`uv run pytest` runs 82 tests in about 2 s:
+
+| file | covers |
+|---|---|
+| `tests/test_gradcheck.py` | every op: finite differences and VJP against an mx reference |
+| `tests/test_cross_entropy_options.py` | `ignore_index`, label smoothing, reductions, N-D inputs, out-of-range labels, FP16 / BF16 |
+| `tests/test_differentiable_reference.py` | `differentiable(reference=...)`, `vjp_check` (including that it rejects a VJP that is 0.1 % off), every norm path and shape class, half precision |
+| `tests/test_finetune.py` | LoRA / QLoRA, padding, SFT, DPO, PPO, gradient checkpointing, weight loader, on a random 2-layer model |
 
 ## Scope
 
 See [`docs/scope.md`](docs/scope.md) for the full statement.
 
 - **In:** the `@differentiable` wrapper + a curated set of common
-  training ops + gradient testing infrastructure. MLX backend, Apple
-  Silicon only.
-- **Out:** CUDA, optimizers, dataloaders, higher-order gradients,
-  forward-mode AD, inference-only paths, source sharing with sister
-  repos.
+  training ops + gradient testing infrastructure, and `metalgrad.finetune`
+  as the worked application of those ops. MLX backend, Apple Silicon only.
+- **Out:** CUDA, a general optimizer / dataloader framework, higher-order
+  gradients, forward-mode AD, inference-only paths, source sharing with
+  sister repos.
 
 ## Install
 
 ```bash
 git clone git@github.com:feiyuehchen/MetalGrad.git
 cd MetalGrad
-uv sync
-uv run python tests/test_gradcheck.py     # all 24 should PASS
+uv sync                 # mlx + numpy, and pytest in the dev group
+uv run pytest           # 82 tests, about 2 s
 ```
+
+Runtime dependencies are `mlx` and `numpy` only. `uv sync --extra finetune`
+adds `transformers`, `datasets` and `huggingface-hub` for the
+`scripts/finetune_*.py` command lines.
 
 ## Relationship to other repos
 
@@ -306,5 +447,5 @@ uv run python tests/test_gradcheck.py     # all 24 should PASS
 
 ## License
 
-MIT.
+MIT, see [`LICENSE`](LICENSE).
 

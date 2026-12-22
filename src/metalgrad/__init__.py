@@ -2,9 +2,11 @@
 
 Public API:
 
-  differentiable(forward_fn)
+  differentiable(forward_fn, reference=None)
       Decorator that registers a Metal-kernel forward and a Python
-      backward (using `mx.custom_function` under the hood).
+      backward (using `mx.custom_function` under the hood). With
+      `reference=`, the backward is derived from an mx-ops
+      implementation of the same function.
 
   ops.*
       30+ pre-built ops: fast Metal forward + correct VJP. Norms,
@@ -13,11 +15,17 @@ Public API:
       See ``from metalgrad.ops import ...`` for the full list.
 
   testing.gradcheck(fn, inputs, rtol=1e-3)
-      Finite-difference gradient checker. CI uses this to guarantee
-      backward correctness for every shipped op.
+      Finite-difference gradient checker.
+
+  testing.vjp_check(op, reference, inputs)
+      Outputs and gradients of an op against a reference written in mx
+      ops, exact to rounding.
+
+  finetune.*
+      QLoRA + SFT / DPO / PPO trainers for small causal LMs.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from metalgrad.differentiable import differentiable
 

@@ -26,10 +26,29 @@
 5. **End-to-end demo** — tiny ConvNeXt classifier trains 50 steps on
    toy data using metalgrad ops; loss decreases.
 
-## v0.2 (planned, not committed)
+## v0.2 — shipped
+
+1. **Baseline corrected.** Every op is measured against the best MLX
+   formulation (`scripts/bench_vs_mlx_fast.py`), not only an unfused mx
+   chain. Consequences: `rms_norm` / `layer_norm` are re-exports of
+   `mx.fast.*` (kernels kept behind `impl="metal"`); `group_norm` /
+   `adaln` keep the kernel forward and take their backward from
+   `mx.fast.layer_norm`.
+2. **`differentiable(reference=...)`** — backward derived from an mx-ops
+   implementation; `testing.vjp_check` to verify any op against one.
+3. **Cross-entropy options** — `ignore_index`, `label_smoothing`,
+   `reduction`, N-D logits, bounds-safe labels, float32 loss.
+4. **`metalgrad.finetune`** — QLoRA + SFT / DPO / PPO for small causal
+   LMs, with gradient checkpointing. This is an application of the ops,
+   kept inside the package so the ops are exercised by a real training
+   loop; it is not a general training framework.
+
+## Later (not committed)
 
 - PyTorch + MPS backend via `torch.autograd.Function`, sharing the
   same Metal source as the MLX path.
+- A fused Metal backward for the norm kernels (the only way
+  `impl="metal"` could beat `mx.fast.*` in training).
 - More ops driven by downstream model needs.
 
 ## Hard OUT-OF-SCOPE (permanent)
@@ -38,8 +57,9 @@
 - Sharing source with `conv1d_for_apple_silicon`. Independent repo.
 - Higher-order derivatives (`mx.grad(mx.grad(...))`).
 - Forward-mode autodiff (JVP).
-- Optimizers / dataloaders / training loops — this is a kernel
-  library, not a framework.
+- A general optimizer / dataloader / training-loop framework — this
+  is a kernel library. `metalgrad.finetune` is the one worked
+  application (v0.2), not a framework.
 - Inference-only paths — those belong in sister repos.
 - Non-differentiable ops (quantization, `argmax`).
 
@@ -49,7 +69,7 @@
 |---|---|---|
 | Correctness | all ops `gradcheck` passes (rtol 1e-2, atol 1e-2) | Done |
 | VJP exactness | every op's VJP matches `mx.grad` of an `mx`-only reference forward to FP32 precision (rel err < 1e-5) | Done |
-| Forward speed | >= 1.5x over `mx.{op}` baseline on representative shape | Done (up to 6.8x) |
+| Forward speed | >= 1.5x over `mx.{op}` baseline on representative shape | Done (up to 6.8x) against an unfused mx chain; see v0.2 item 1 for the comparison with `mx.fast.*` |
 | Backward speed | not slower than `mx.grad` baseline | Done |
 | End-to-end | tiny ConvNeXt train loop runs 50 steps, loss monotonically decreases | Done |
 
@@ -57,41 +77,23 @@
 
 ```
 MetalGrad/
-├── pyproject.toml
-├── README.md
-├── CHANGELOG.md
-├── docs/
-│   └── scope.md
+├── pyproject.toml, uv.lock, LICENSE
+├── README.md, CHANGELOG.md
+├── docs/scope.md
 ├── src/metalgrad/
-│   ├── __init__.py
-│   ├── differentiable.py
-│   ├── ops/
-│   │   ├── __init__.py
-│   │   ├── activations.py
-│   │   ├── adaln.py
-│   │   ├── attention.py
-│   │   ├── conv1d.py
-│   │   ├── conv2d.py
-│   │   ├── cross_entropy.py
-│   │   ├── depthwise_conv2d.py
-│   │   ├── group_norm.py
-│   │   ├── kl_div.py
-│   │   ├── layer_norm.py
-│   │   ├── losses_extra.py
-│   │   ├── matmul.py
-│   │   ├── mse.py
-│   │   ├── optim.py
-│   │   ├── position.py
-│   │   ├── rms_norm.py
-│   │   ├── rope.py
-│   │   └── swiglu_ffn.py
-│   └── testing/
-│       ├── __init__.py
-│       └── gradcheck.py
+│   ├── differentiable.py        # @differentiable, reference-derived VJP
+│   ├── ops/                     # one module per op family
+│   ├── testing/gradcheck.py     # gradcheck, vjp_check
+│   └── finetune/                # lora, data, sft, dpo, ppo, memory, models/
 ├── scripts/
-│   ├── bench_ops.py
+│   ├── bench_ops.py             # vs an unfused mx chain
 │   ├── bench_scaling.py
-│   └── train_tiny_demo.py
+│   ├── bench_vs_mlx_fast.py     # vs the best MLX formulation
+│   ├── train_tiny_demo.py
+│   └── finetune_{sft,dpo,ppo}.py
 └── tests/
-    └── test_gradcheck.py
+    ├── test_gradcheck.py
+    ├── test_cross_entropy_options.py
+    ├── test_differentiable_reference.py
+    └── test_finetune.py
 ```
