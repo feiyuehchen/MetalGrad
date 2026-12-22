@@ -9,7 +9,6 @@ Components:
 """
 from __future__ import annotations
 
-import math
 import time
 from dataclasses import dataclass, field
 from typing import Callable
@@ -18,9 +17,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.utils
 
-from metalgrad.ops import cross_entropy_per_token, log_sigmoid, clip_grad_norm, adamw_step
-from metalgrad.finetune.memory import log_memory, clear_cache, get_memory_mb
-from metalgrad.finetune.dpo import compute_log_probs
+from metalgrad.ops import cross_entropy_per_token, clip_grad_norm, adamw_step
+from metalgrad.finetune.memory import clear_cache, get_memory_mb
 
 
 @dataclass
@@ -41,6 +39,7 @@ class PPOConfig:
     max_gen_len: int = 128
     num_rollout_rounds: int = 10
     log_every: int = 1
+    eos_token_id: int | None = None  # set from tokenizer.eos_token_id; None = no early stop
 
 
 class ValueHead(nn.Module):
@@ -124,9 +123,14 @@ def generate_response(
     prompt_ids: mx.array,
     max_len: int = 128,
     temperature: float = 1.0,
-    eos_token_id: int = 2,
+    eos_token_id: int | None = None,
 ) -> list[int]:
-    """Autoregressive sampling from the model."""
+    """Autoregressive sampling from the model.
+
+    ``eos_token_id`` must come from the tokenizer/config; pass ``None`` to
+    disable early stopping (a hardcoded id would silently never match for
+    models whose EOS differs, e.g. Qwen/Llama).
+    """
     tokens = prompt_ids.tolist() if hasattr(prompt_ids, "tolist") else list(prompt_ids)
     for _ in range(max_len):
         input_ids = mx.array([tokens], dtype=mx.int32)
@@ -139,7 +143,7 @@ def generate_response(
         else:
             next_token = int(mx.argmax(next_logits))
         tokens.append(next_token)
-        if next_token == eos_token_id:
+        if eos_token_id is not None and next_token == eos_token_id:
             break
     return tokens[len(prompt_ids):]
 
@@ -154,7 +158,8 @@ def collect_rollout(
     """Collect rollout samples: generate responses and compute values/log-probs."""
     rollout = []
     for prompt_ids in prompts[:cfg.rollout_size]:
-        response_tokens = generate_response(model, prompt_ids, max_len=cfg.max_gen_len)
+        response_tokens = generate_response(
+            model, prompt_ids, max_len=cfg.max_gen_len, eos_token_id=cfg.eos_token_id)
         if len(response_tokens) < 2:
             continue
 
@@ -162,16 +167,16 @@ def collect_rollout(
         full_ids = mx.array([full_tokens[:-1]], dtype=mx.int32)
         full_labels = mx.array([full_tokens[1:]], dtype=mx.int32)
 
-        logits = model(full_ids)
+        # one trunk pass: logits and value-head input both come from `hidden`
+        hidden = model.hidden_states(full_ids)
+        logits = model.logits_from_hidden(hidden)
         B, T, V = logits.shape
         per_token_loss = cross_entropy_per_token(
             logits.reshape(B * T, V), full_labels.reshape(B * T))
         old_log_probs = -per_token_loss.reshape(B, T)
-        mx.eval(old_log_probs)
 
-        hidden = _get_hidden_states(model, full_ids)
         values = value_head(hidden).squeeze(0)
-        mx.eval(values)
+        mx.eval(old_log_probs, values)
 
         prompt_len = len(prompt_ids)
         response_len = len(response_tokens)
@@ -201,16 +206,21 @@ def collect_rollout(
     return rollout
 
 
-def _get_hidden_states(model: nn.Module, input_ids: mx.array) -> mx.array:
-    """Run model forward and return the hidden states before lm_head."""
-    from metalgrad.ops import rms_norm
-    h = model.embed_tokens(input_ids)
-    T = input_ids.shape[1]
-    mask = nn.MultiHeadAttention.create_additive_causal_mask(T).astype(h.dtype)
-    for layer in model.layers:
-        h = layer(h, mask)
-    h = rms_norm(h, model.norm_weight, model._eps)
-    return h
+def _adamw_apply(trainable, grads_tree, opt_state, *, lr, weight_decay, step, max_grad_norm):
+    """Clip grads and apply one AdamW step per parameter.
+
+    Returns (updates, new_opt_state). ``trainable`` and ``opt_state`` must be in
+    the same order as tree_flatten(grads_tree) (both derive from the same module).
+    """
+    grad_list = [v for _, v in mlx.utils.tree_flatten(grads_tree)]
+    _, clipped = clip_grad_norm(grad_list, max_grad_norm)
+    updates, new_state = [], []
+    for (name, param), grad, (sn, m, v) in zip(trainable, clipped, opt_state):
+        new_p, new_m, new_v = adamw_step(
+            param, grad, m, v, lr=lr, weight_decay=weight_decay, step=step)
+        updates.append((name, new_p))
+        new_state.append((sn, new_m, new_v))
+    return updates, new_state
 
 
 def train_ppo(
@@ -234,11 +244,10 @@ def train_ppo(
     if cfg is None:
         cfg = PPOConfig()
 
-    all_trainable = list(mlx.utils.tree_flatten(model.trainable_parameters()))
+    model_trainable = list(mlx.utils.tree_flatten(model.trainable_parameters()))
     vh_trainable = list(mlx.utils.tree_flatten(value_head.trainable_parameters()))
-    all_params = all_trainable + [("vh." + n, p) for n, p in vh_trainable]
-
-    opt_state = [(name, mx.zeros_like(p), mx.zeros_like(p)) for name, p in all_params]
+    opt_state_model = [(n, mx.zeros_like(p), mx.zeros_like(p)) for n, p in model_trainable]
+    opt_state_vh = [(n, mx.zeros_like(p), mx.zeros_like(p)) for n, p in vh_trainable]
 
     total_rounds = cfg.num_rollout_rounds
     print(f"PPO: {len(prompts)} prompts, {total_rounds} rounds, "
@@ -262,15 +271,16 @@ def train_ppo(
                 full_labels = sample.full_labels[None]
                 response_len = len(sample.response_ids)
 
-                def loss_fn(model_inner, vhead_inner):
-                    logits = model_inner(full_ids)
+                def loss_fn():
+                    # single trunk pass feeds both the policy logits and the value head
+                    hidden = model.hidden_states(full_ids)
+                    logits = model.logits_from_hidden(hidden)
                     B, T, V = logits.shape
                     per_tok = cross_entropy_per_token(
                         logits.reshape(B * T, V), full_labels.reshape(B * T))
                     new_log_probs = -per_tok.reshape(B, T)[:, -response_len:]
 
-                    hidden = _get_hidden_states(model_inner, full_ids)
-                    new_values = vhead_inner(hidden)[:, -response_len:]
+                    new_values = value_head(hidden)[:, -response_len:]
 
                     policy_loss = ppo_clip_loss(
                         new_log_probs.squeeze(0), sample.old_log_probs,
@@ -279,31 +289,36 @@ def train_ppo(
 
                     return policy_loss + cfg.vf_coef * value_loss
 
-                loss, (grads_model, grads_vh) = nn.value_and_grad(
-                    model, loss_fn, argnums=(0, 1)
-                )(model, value_head) if False else (None, (None, None))
+                # differentiate w.r.t. BOTH the model and the value head so the
+                # critic actually trains (mirrors nn.value_and_grad for two modules)
+                def forward(model_params, vh_params):
+                    model.update(model_params)
+                    value_head.update(vh_params)
+                    return loss_fn()
 
-                loss_val, grads = nn.value_and_grad(model, lambda m: loss_fn(m, value_head))(model)
+                loss_val, (grads_model, grads_vh) = mx.value_and_grad(
+                    forward, argnums=(0, 1)
+                )(model.trainable_parameters(), value_head.trainable_parameters())
 
                 global_step += 1
-                grad_list = [v for _, v in mlx.utils.tree_flatten(grads)]
-                _, clipped = clip_grad_norm(grad_list, cfg.max_grad_norm)
 
-                trainable_now = list(mlx.utils.tree_flatten(model.trainable_parameters()))
-                new_state = []
-                updates = []
-                for (name, param), grad, (sn, m, v) in zip(
-                    trainable_now, clipped, opt_state[:len(trainable_now)]
-                ):
-                    new_p, new_m, new_v = adamw_step(
-                        param, grad, m, v,
-                        lr=cfg.lr, weight_decay=cfg.weight_decay, step=global_step)
-                    updates.append((name, new_p))
-                    new_state.append((sn, new_m, new_v))
-                opt_state = new_state + opt_state[len(trainable_now):]
+                model_trainable = list(mlx.utils.tree_flatten(model.trainable_parameters()))
+                model_updates, opt_state_model = _adamw_apply(
+                    model_trainable, grads_model, opt_state_model,
+                    lr=cfg.lr, weight_decay=cfg.weight_decay, step=global_step,
+                    max_grad_norm=cfg.max_grad_norm)
+                model.load_weights(model_updates, strict=False)
 
-                model.load_weights(updates, strict=False)
-                mx.eval(loss_val, *[p for _, p in updates])
+                vh_trainable = list(mlx.utils.tree_flatten(value_head.trainable_parameters()))
+                vh_updates, opt_state_vh = _adamw_apply(
+                    vh_trainable, grads_vh, opt_state_vh,
+                    lr=cfg.lr, weight_decay=cfg.weight_decay, step=global_step,
+                    max_grad_norm=cfg.max_grad_norm)
+                value_head.load_weights(vh_updates, strict=False)
+
+                mx.eval(loss_val,
+                        *[p for _, p in model_updates],
+                        *[p for _, p in vh_updates])
 
         if round_idx % cfg.log_every == 0:
             mem = get_memory_mb()

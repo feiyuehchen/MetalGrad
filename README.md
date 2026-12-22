@@ -185,6 +185,51 @@ fused kernel stays constant. From `scripts/bench_scaling.py`:
 At the largest shape our kernels reach **60–67% of the 150 GB/s
 theoretical bandwidth peak**; mx is at 18–27% peak.
 
+## Prior art & acknowledgements
+
+None of the acceleration techniques here are original to MetalGrad. They are
+well-established methods from the CUDA / Triton training-kernel world, and this
+project is a *port + curated packaging* of them for Apple Silicon (MLX / Metal),
+not a new algorithm. Credit where it is due:
+
+- **Online / streaming softmax** (the single-pass running-`(max, sum)`
+  recurrence in `cross_entropy.py`) — Milakov & Gimelshein, *Online normalizer
+  calculation for softmax*, NVIDIA, 2018
+  ([arXiv:1805.02867](https://arxiv.org/abs/1805.02867), Algorithm 3). Also the
+  basis of FlashAttention.
+- **Fused cross-entropy without a materialized `(N, V)` logits/softmax tensor**
+  — Apple's *Cut Cross-Entropy* (CCE),
+  [arXiv:2411.09009](https://arxiv.org/abs/2411.09009) (ICLR 2025 Oral;
+  [apple/ml-cross-entropy](https://github.com/apple/ml-cross-entropy));
+  LinkedIn's [Liger Kernel](https://github.com/linkedin/Liger-Kernel)
+  fused-linear-cross-entropy
+  ([arXiv:2410.10989](https://arxiv.org/abs/2410.10989)); and the OpenAI Triton
+  [fused-softmax tutorial](https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html).
+- **Fusing memory-bound norm / activation ops into one read-once / write-once
+  kernel** — NVIDIA [Apex](https://github.com/NVIDIA/apex) `FusedLayerNorm` /
+  `FusedRMSNorm`, the Triton
+  [LayerNorm tutorial](https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html),
+  Liger Kernel, and XLA producer–consumer operator fusion.
+- **Recompute-in-backward** (stream the gradient instead of storing softmax) —
+  activation / gradient checkpointing, Chen et al. 2016
+  ([arXiv:1604.06174](https://arxiv.org/abs/1604.06174)); and FlashAttention's
+  recompute-in-backward, Dao et al. 2022
+  ([arXiv:2205.14135](https://arxiv.org/abs/2205.14135)).
+- **Warp / SIMD-group tree reduction** (`simd_shuffle_xor` butterfly) — the
+  Metal equivalent of NVIDIA's long-standing warp-shuffle primitives
+  (`__shfl_xor`).
+- **The fast kernels we re-export** (`mx.fast.rope`,
+  `mx.fast.scaled_dot_product_attention`, and the `mx.fast.metal_kernel`
+  primitive itself) are all from [MLX](https://github.com/ml-explore/mlx)
+  (Apple, 2023).
+
+**What is actually MetalGrad's own contribution is engineering integration, not
+algorithms:** the `@differentiable` / `.vjp` wrapper that pairs a fast custom
+`mx.fast.metal_kernel` forward with a hand-written backward so the op is usable
+under `mx.grad` for training (MLX otherwise raises `Primitive::vjp Not
+implemented for CustomKernel` on a raw custom kernel), plus the curated bundle
+of these known kernels as a training-ready op set for Apple Silicon.
+
 ## Higher-level convenience APIs
 
 - **`swiglu_ffn(x, W_gate_up, W_down, ...)`** — Llama-style SwiGLU FFN

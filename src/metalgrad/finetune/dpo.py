@@ -11,7 +11,6 @@ softmax tensors when computing per-token log-probs.
 """
 from __future__ import annotations
 
-import math
 import time
 from dataclasses import dataclass
 
@@ -43,13 +42,16 @@ def compute_log_probs(model: nn.Module, input_ids: mx.array, labels: mx.array) -
     Uses metalgrad's fused cross_entropy_per_token (online softmax,
     no materialized softmax tensor).
     """
+    # input_ids / labels arrive already next-token aligned from data.py
+    # (ids = tokens[:-1], labels = tokens[1:]), so logits[:, t] predicts
+    # labels[:, t] directly — do NOT shift again here (matches SFT/PPO).
     logits = model(input_ids)
     B, T, V = logits.shape
     per_token_loss = cross_entropy_per_token(
-        logits[:, :-1, :].reshape((B * (T - 1)), V),
-        labels[:, 1:].reshape(B * (T - 1)),
+        logits.reshape(B * T, V),
+        labels.reshape(B * T),
     )
-    return -mx.sum(per_token_loss.reshape(B, T - 1), axis=-1)
+    return -mx.sum(per_token_loss.reshape(B, T), axis=-1)
 
 
 def dpo_loss(

@@ -14,7 +14,6 @@ import mlx.core as mx
 from metalgrad.finetune.models import load_model
 from metalgrad.finetune.lora import apply_lora, trainable_count
 from metalgrad.finetune.ppo import train_ppo, ValueHead, heuristic_reward, PPOConfig
-from metalgrad.finetune.memory import get_memory_mb
 
 
 def main():

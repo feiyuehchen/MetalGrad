@@ -38,13 +38,19 @@ class LoRALinear(nn.Module):
         if isinstance(base, nn.QuantizedLinear):
             in_dim = base.weight.shape[1] * (32 // base.bits)
             out_dim = base.weight.shape[0]
+            compute_dtype = base.scales.dtype
         else:
             in_dim = base.weight.shape[1]
             out_dim = base.weight.shape[0]
+            compute_dtype = base.weight.dtype
 
+        # Match the base layer's compute dtype (bf16/fp16 for a quantized base).
+        # If the adapters were fp32, ``x @ lora_a`` would promote activations to
+        # fp32 and run the entire rest of the forward in fp32 — defeating QLoRA's
+        # low-precision memory/throughput win.
         self.base = base
-        self.lora_a = mx.random.normal((in_dim, rank)) * (1.0 / math.sqrt(rank))
-        self.lora_b = mx.zeros((rank, out_dim))
+        self.lora_a = (mx.random.normal((in_dim, rank)) * (1.0 / math.sqrt(rank))).astype(compute_dtype)
+        self.lora_b = mx.zeros((rank, out_dim), dtype=compute_dtype)
         self.scale = alpha / rank
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -190,7 +196,9 @@ def load_lora(model: nn.Module, path: str | Path):
             loaded += 1
     if loaded == 0:
         raise ValueError(f"no matching LoRA parameters found in {path}")
-    model.load_weights(list(updates.items()))
+    # strict=False: we are loading only the LoRA-adapter subset, not every
+    # model parameter, so the default strict=True would raise.
+    model.load_weights(list(updates.items()), strict=False)
 
 
 __all__ = [

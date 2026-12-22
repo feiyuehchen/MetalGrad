@@ -9,13 +9,10 @@ from __future__ import annotations
 import argparse
 import time
 
-import mlx.core as mx
-
 from metalgrad.finetune.models import load_model
 from metalgrad.finetune.lora import apply_lora, trainable_count
 from metalgrad.finetune.data import load_dpo_dataset, load_tokenizer
 from metalgrad.finetune.dpo import train_dpo, precompute_ref_logprobs, DPOConfig
-from metalgrad.finetune.memory import get_memory_mb
 
 
 def main():

@@ -9,8 +9,6 @@ from __future__ import annotations
 import argparse
 import time
 
-import mlx.core as mx
-
 from metalgrad.finetune.models import load_model
 from metalgrad.finetune.lora import apply_lora, trainable_count
 from metalgrad.finetune.data import load_sft_dataset, load_tokenizer

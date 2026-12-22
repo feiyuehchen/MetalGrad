@@ -1,7 +1,6 @@
 """Dataset loading and tokenization for SFT / DPO / PPO."""
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Iterator
 
 import mlx.core as mx

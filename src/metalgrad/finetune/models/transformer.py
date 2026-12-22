@@ -20,9 +20,9 @@ class Attention(nn.Module):
         self.head_dim = cfg.head_dim
         self.scale = cfg.head_dim ** -0.5
 
-        self.q_proj = nn.Linear(cfg.hidden_size, cfg.num_attention_heads * cfg.head_dim, bias=False)
-        self.k_proj = nn.Linear(cfg.hidden_size, cfg.num_key_value_heads * cfg.head_dim, bias=False)
-        self.v_proj = nn.Linear(cfg.hidden_size, cfg.num_key_value_heads * cfg.head_dim, bias=False)
+        self.q_proj = nn.Linear(cfg.hidden_size, cfg.num_attention_heads * cfg.head_dim, bias=cfg.attention_bias)
+        self.k_proj = nn.Linear(cfg.hidden_size, cfg.num_key_value_heads * cfg.head_dim, bias=cfg.attention_bias)
+        self.v_proj = nn.Linear(cfg.hidden_size, cfg.num_key_value_heads * cfg.head_dim, bias=cfg.attention_bias)
         self.o_proj = nn.Linear(cfg.num_attention_heads * cfg.head_dim, cfg.hidden_size, bias=False)
 
         self._rope_fn = self._make_rope_fn(cfg)
@@ -108,13 +108,14 @@ class CausalLM(nn.Module):
         else:
             self.lm_head = None
 
-    def __call__(
+    def hidden_states(
         self,
         input_ids: mx.array,
         mask: mx.array | None = None,
         offset: int = 0,
     ) -> mx.array:
-        """Forward pass. Returns logits (B, T, V)."""
+        """Run the transformer trunk and return the final hidden states
+        (after the output norm, before lm_head). (B, T, hidden_size)."""
         h = self.embed_tokens(input_ids)
 
         if mask is None and input_ids.shape[1] > 1:
@@ -125,11 +126,22 @@ class CausalLM(nn.Module):
         for layer in self.layers:
             h = layer(h, mask, offset)
 
-        h = rms_norm(h, self.norm_weight, self._eps)
+        return rms_norm(h, self.norm_weight, self._eps)
 
+    def logits_from_hidden(self, h: mx.array) -> mx.array:
+        """Project final hidden states to vocab logits (B, T, V)."""
         if self.lm_head is not None:
             return self.lm_head(h)
         return h @ self.embed_tokens.weight.T
+
+    def __call__(
+        self,
+        input_ids: mx.array,
+        mask: mx.array | None = None,
+        offset: int = 0,
+    ) -> mx.array:
+        """Forward pass. Returns logits (B, T, V)."""
+        return self.logits_from_hidden(self.hidden_states(input_ids, mask, offset))
 
     @property
     def num_params(self) -> int:

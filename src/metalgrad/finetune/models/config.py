@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -14,16 +14,25 @@ class ModelConfig:
     num_hidden_layers: int = 16
     num_attention_heads: int = 32
     num_key_value_heads: int = 8
+    head_dim: int | None = None
     vocab_size: int = 128256
     max_position_embeddings: int = 131072
     rms_norm_eps: float = 1e-5
     rope_theta: float = 500000.0
     tie_word_embeddings: bool = True
+    attention_bias: bool = False
     rope_scaling: dict | None = None
 
-    @property
-    def head_dim(self) -> int:
-        return self.hidden_size // self.num_attention_heads
+    def __post_init__(self):
+        # head_dim is a real field (not a derived @property) so that an
+        # explicit value in config.json survives from_json's field filter.
+        # Fall back to the standard hidden_size / num_heads only when absent.
+        if self.head_dim is None:
+            self.head_dim = self.hidden_size // self.num_attention_heads
+        # Qwen2 architecture always uses bias on the q/k/v projections; HF
+        # config.json encodes this in the architecture, not an explicit flag.
+        if self.model_type == "qwen2":
+            self.attention_bias = True
 
     @classmethod
     def from_json(cls, path: str | Path) -> ModelConfig:

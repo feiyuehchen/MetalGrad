@@ -3,14 +3,14 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.utils
 
-from metalgrad.ops import cross_entropy, clip_grad_norm, adamw_step
-from metalgrad.finetune.memory import log_memory, clear_cache, check_memory_budget, estimate_training_memory_mb
+from metalgrad.ops import cross_entropy_per_token, clip_grad_norm, adamw_step
+from metalgrad.finetune.memory import log_memory, clear_cache
 
 
 @dataclass
@@ -79,19 +79,22 @@ def train_sft(
     def loss_fn(model, input_ids, labels):
         logits = model(input_ids)
         B, T, V = logits.shape
-        mask = labels != 0  # ignore padding
-        loss = cross_entropy(logits.reshape(B * T, V), labels.reshape(B * T))
-        return loss
+        mask = (labels != 0).reshape(B * T).astype(logits.dtype)  # ignore padding (id 0)
+        per_tok = cross_entropy_per_token(logits.reshape(B * T, V), labels.reshape(B * T))
+        # masked mean: padded positions contribute neither loss nor gradient
+        return mx.sum(per_tok * mask) / mx.maximum(mask.sum(), 1.0)
 
     loss_and_grad = nn.value_and_grad(model, loss_fn)
 
     global_step = 0
     accum_loss = 0.0
+    accum_grads = None
     best_val_loss = float("inf")
     t0 = time.time()
 
     for epoch in range(cfg.epochs):
         epoch_loss = 0.0
+        epoch_steps = 0
         n_batches = 0
 
         for batch in batch_iterator(
@@ -101,13 +104,20 @@ def train_sft(
         ):
             loss, grads = loss_and_grad(model, batch["input_ids"], batch["labels"])
             accum_loss += loss
+            # accumulate the gradient trees across micro-batches, not just the loss
+            accum_grads = grads if accum_grads is None else \
+                mlx.utils.tree_map(lambda a, b: a + b, accum_grads, grads)
 
             if (n_batches + 1) % cfg.gradient_accumulation == 0:
                 global_step += 1
+                epoch_steps += 1
                 lr = cosine_schedule(global_step, total_steps, cfg)
 
-                grad_list = [v for _, v in mlx.utils.tree_flatten(grads)]
-                total_norm, clipped_grads = clip_grad_norm(grad_list, cfg.max_grad_norm)
+                if cfg.gradient_accumulation > 1:
+                    accum_grads = mlx.utils.tree_map(
+                        lambda g: g / cfg.gradient_accumulation, accum_grads)
+                grad_list = [v for _, v in mlx.utils.tree_flatten(accum_grads)]
+                _, clipped_grads = clip_grad_norm(grad_list, cfg.max_grad_norm)
 
                 trainable = list(mlx.utils.tree_flatten(model.trainable_parameters()))
                 new_state = []
@@ -126,10 +136,11 @@ def train_sft(
 
                 epoch_loss += float(accum_loss) / cfg.gradient_accumulation
                 accum_loss = 0.0
+                accum_grads = None
 
                 if global_step % cfg.log_every == 0:
                     elapsed = time.time() - t0
-                    avg_loss = epoch_loss / global_step if global_step > 0 else 0
+                    avg_loss = epoch_loss / max(epoch_steps, 1)
                     log_memory(global_step, avg_loss)
                     print(f"  epoch {epoch+1}/{cfg.epochs} | step {global_step}/{total_steps} | "
                           f"lr {lr:.2e} | loss {avg_loss:.4f} | {elapsed:.1f}s")
@@ -162,7 +173,10 @@ def evaluate(model: nn.Module, val_data: list[dict], cfg: SFTConfig) -> float:
     for batch in batch_iterator(val_data, cfg.batch_size, shuffle=False, seed=0):
         logits = model(batch["input_ids"])
         B, T, V = logits.shape
-        loss = cross_entropy(logits.reshape(B * T, V), batch["labels"].reshape(B * T))
+        labels = batch["labels"]
+        mask = (labels != 0).reshape(B * T).astype(logits.dtype)
+        per_tok = cross_entropy_per_token(logits.reshape(B * T, V), labels.reshape(B * T))
+        loss = mx.sum(per_tok * mask) / mx.maximum(mask.sum(), 1.0)
         mx.eval(loss)
         total_loss += float(loss)
         n += 1

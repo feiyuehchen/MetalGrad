@@ -36,12 +36,20 @@ def estimate_training_memory_mb(
     gradient_checkpointing: bool = True,
 ) -> dict[str, float]:
     """Rough memory estimate for QLoRA training."""
-    model_mb = param_count * bits / 8 / 1e6
+    # ``param_count`` is the POST-quantization parameter-element count: quantized
+    # weights are uint32-packed (4 bytes/element, already encoding the int4/int8
+    # packing), so the real footprint is ~4 bytes per counted element. Do NOT also
+    # multiply by bits/8 — that double-applies the quantization discount and made
+    # this OOM pre-flight under-count model memory ~8x.
+    model_mb = param_count * 4 / 1e6
     lora_mb = lora_param_count * 2 / 1e6  # fp16
     optimizer_mb = lora_param_count * 2 * 2 / 1e6  # m + v in fp16
     activation_mb = batch_size * seq_len * hidden_dim * num_layers * 2 / 1e6
-    if gradient_checkpointing:
-        activation_mb *= 0.35  # ~65% savings
+    # NOTE: gradient checkpointing is not yet wired into the transformer forward
+    # (no mx.checkpoint), so we do NOT discount activations for it — assuming a
+    # ~65% saving here would make this pre-flight under-protect. Re-enable once
+    # checkpointing is actually implemented.
+    _ = gradient_checkpointing
     kv_cache_mb = batch_size * seq_len * hidden_dim * num_layers * 2 * 2 / 1e6
     total = model_mb + lora_mb + optimizer_mb + activation_mb + kv_cache_mb
     return {
