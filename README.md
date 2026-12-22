@@ -511,8 +511,11 @@ emb = ngram_embedding(input_ids, table, spec)     # (B, T, 16 * dim)
   derives the multipliers and primes the way the reference does.
 - **`topk` / `topk_router`.** Selection along the last axis; values are
   gathered from the input, so gradients flow to the selected entries.
-  `impl="metal"` is a radix-select kernel with a defined choice among
-  equal values (lowest index first).
+  The Metal kernel runs 32 threads per row and finds the k-th largest
+  value in 8 counting passes whatever k is; among equal values it keeps
+  the lowest index.
+- **`ngram_compact_rows` / `ngram_embedding_delta` / `ngram_merge_delta`.**
+  Train only the rows of the table that the data touches.
 
 Checked against `transformers` 5.28.0.dev0 with the real Qwen4-35B-A3B
 config and no weights: head sizes, offsets, multipliers and table length
@@ -521,22 +524,48 @@ router indices identical and weights within 2.2e-5; the indexer's top-512
 selects the same sets as `select_topk_indices`.
 
 Against MLX ops (`scripts/bench_topk_ngram.py`; M3 Pro, 18 GB, macOS
-15.8.5, mlx 0.31.2, mains power; min of 8, three runs, µs):
+15.8.5, mlx 0.31.2, mains power, desktop in use; variants interleaved,
+min of 30, µs). "Floor" is an elementwise op on the same input, i.e.
+what any GPU call costs at that size:
 
-| case | Metal | MLX ops | Metal is |
+| top-k indices | Metal | `mx.argpartition` | floor | Metal is |
+|---|---|---|---|---|
+| 4 of 64, 8192 rows | 962 | 768 | 191 | 0.80× |
+| router: 8 of 256, 4096 rows | 927 | 915 | 234 | 0.99× |
+| 64 of 512, 4096 rows | 731 | 804 | 261 | 1.10× |
+| 128 of 1024, 2048 rows | 761 | 925 | 274 | 1.22× |
+| indexer: 512 of 2048, 2048 rows | 880 | 1347 | 409 | 1.53× |
+| 2048 of 16384, 256 rows | 1554 | 3274 | 386 | 2.11× |
+| sampling: 50 of 32000, 64 rows | 1430 | 1914 | 261 | 1.34× |
+
+`topk(impl="auto")`, the default, uses the kernel from 512 entries per
+row and `mx.argpartition` below. For Qwen4 that means the MoE router
+stays on MLX (no gain to be had at 256) and the indexer uses the kernel.
+
+| hashed n-gram embedding | Metal | MLX ops | Metal is |
 |---|---|---|---|
-| n-gram ids, 4 × 2048 tokens, 16 heads | 227–460 | 494–903 (int64 ops) | 2.0–2.2× faster |
-| n-gram embedding forward, 3.2 M-row fp16 table | 809–846 (`gather`), 914–917 (`fused`) | 1034–1232 | 1.2–1.5× faster |
-| … forward + backward to the table | 8078–8212, 8232–8386 | 8105–9450 | the same (the scatter into the table dominates) |
-| top-8 of 256, 4096 rows, indices | 940–1627 | 403–1095 (`mx.argpartition`) | 0.4–0.7× |
-| top-512 of 2048, 2048 rows, indices | 2355–2440 | 1594–1657 | 0.66–0.68× |
+| ids, 4 × 2048 tokens, 16 heads | 235 | 764 (int64 ops) | 3.3× |
+| ids, 8 × 16384 tokens | 369 | 2267 | 6.2× |
+| lookup forward, 3.2 M-row fp16 table | 799 (`gather`), 939 (`fused`) | 1031 | 1.3× |
+| forward + backward, gradient on the whole table | 8627 | 8992 | 1.0× |
+| forward + backward, row-sparse delta (128 k rows touched) | 2009 | | 4.3× over the dense gradient |
 
-So the n-gram hash earns its kernel and top-k does not: `topk` defaults
-to `impl="mx"`, and the Metal kernel is there for its tie rule or for
-further work. `ngram_embedding` defaults to the Metal hash followed by
-MLX indexing (`impl="gather"`); `impl="fused"` does hash and copy in one
-kernel and was not faster. The decode-time token cache and packed-sequence
-boundaries of the reference n-gram layer are not implemented.
+What was changed after the first version, component by component:
+
+| component | where the time went | change | effect |
+|---|---|---|---|
+| top-k kernel | one thread per row scanning the row serially: latency grew with the row length (1.7 ms for 8 rows of 2048) | 32 threads per row over contiguous chunks, counts combined with SIMD-group sums, 4 bits per pass | 512 of 2048: 2440 → 880 µs; from slower than MLX to 1.5× faster |
+| top-k, MLX path | a negated copy of the input before `argpartition` | partition ascending and take the tail | one pass over the input saved |
+| n-gram hash | the 64-bit `%` (emulated on the GPU), once per head | mix once per n-gram order; fold the modulus in 32-bit steps when the primes are below 2²⁴ (Qwen4's are 10⁷) | 8 × 16384 tokens: 1058 → 308 µs in the same run; 6.2× over MLX instead of 2× |
+| lookup | already memory-bound (33 MB moved in 0.8 ms) | none; the fused hash + copy kernel is kept but is not faster than hash + MLX indexing | |
+| backward to the table | allocating and zero-filling a gradient the size of the table (8.2 ms of 8.6 ms; 41 GB at Qwen4's size) | train a `delta` over the touched rows, merge once at the end | 4.3× here, and independent of the table size |
+| measurement | min of 8, variant by variant, moved 2× between runs at these sub-millisecond sizes | interleaved variants, min of 30, floor reported | the first version's "top-k is 0.4–0.7×" was partly this noise |
+
+Not done: the router at 256 entries sits at about 4× the floor in both
+implementations, so a different algorithm (not a faster kernel of the
+same kind) would be needed to move it; the decode-time token cache and
+packed-sequence boundaries of the reference n-gram layer; MoE expert
+dispatch and the indexer's key compression.
 
 ## Higher-level convenience APIs
 
@@ -596,7 +625,7 @@ gradcheck(lambda x, w: mx.sum(my_op(x, w) ** 2), [x, w], rtol=5e-2)
 vjp_check(my_op, my_op_mx, [x, w], rtol=1e-5)
 ```
 
-`uv run pytest` runs 160 tests in about 4 s:
+`uv run pytest` runs 163 tests in about 4 s:
 
 | file | covers |
 |---|---|

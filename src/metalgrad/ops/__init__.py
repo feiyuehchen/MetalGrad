@@ -34,7 +34,10 @@ from metalgrad.ops.rope import (
 )
 from metalgrad.ops.adaln import adaln
 from metalgrad.ops.topk import topk, topk_router
-from metalgrad.ops.ngram_embedding import NGramHash, ngram_ids, ngram_embedding
+from metalgrad.ops.ngram_embedding import (
+    NGramHash, ngram_ids, ngram_embedding,
+    ngram_compact_rows, ngram_embedding_delta, ngram_merge_delta,
+)
 from metalgrad.ops.optim import adamw_step, ema_update, clip_grad_norm
 from metalgrad.ops.group_norm import group_norm
 from metalgrad.ops.losses_extra import (
@@ -44,6 +47,7 @@ from metalgrad.ops.position import sinusoidal_pe
 
 __all__ = [
     "topk", "topk_router", "NGramHash", "ngram_ids", "ngram_embedding",
+    "ngram_compact_rows", "ngram_embedding_delta", "ngram_merge_delta",
     "matmul", "rms_norm",
     "conv1d", "conv2d", "depthwise_conv2d",
     "layer_norm",

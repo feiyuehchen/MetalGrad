@@ -19,7 +19,8 @@ multipliers from a splitmix64 stream, and the primes that follow
 ``vocab_size_base``.
 
 Two Metal kernels: `ngram_ids` (the 64-bit hash, one thread per position
-and head) and the fused lookup inside `ngram_embedding` (hash + copy of
+and n-gram order; the modulus is folded in 32-bit steps when the head
+sizes allow) and the fused lookup inside `ngram_embedding` (hash + copy of
 the row in one pass, no index tensor). The backward of the lookup is a
 scatter-add of the cotangent into the table through `mx` indexing.
 
@@ -116,9 +117,8 @@ class NGramHash:
                 mx.array(np.asarray(self.head_offsets, dtype=np.int32)))
 
 
-# Shared by both kernels: row index of (position `pos`, head `h`).
-_HASH_SRC = """
-    uint n = (uint)h / (uint)HPN + 2u;            // n-gram order of this head
+# 64-bit mix of the n-gram of order `n` ending at `pos`.
+_MIX_SRC = """
     uint t = pos % (uint)T_LEN;                   // position inside its sequence
     ulong mixed = (ulong)(uint)ids[pos] * (((ulong)mult_hi[0] << 32) | (ulong)mult_lo[0]);
     bool alive = true;                            // no eos crossed yet
@@ -132,55 +132,90 @@ _HASH_SRC = """
         }
         mixed ^= (ulong)(uint)tok * (((ulong)mult_hi[j] << 32) | (ulong)mult_lo[j]);
     }
-    uint row = (uint)(mixed % (ulong)(uint)head_sizes[h]) + (uint)head_offsets[h];
+    uint mh = (uint)(mixed >> 32), ml = (uint)mixed;
 """
 
+# `mixed mod p` for head `h`, result in `r`. A 64-bit `%` is slow on the
+# GPU and was most of the kernel's time. For p <= 2^24 the remainder is
+# folded with 32-bit operations only: the high word, then the low word
+# one byte at a time ((r << 8) | byte stays below 2^32).
+_MOD_SMALL = """
+        uint p = (uint)head_sizes[h];
+        uint r = mh % p;
+        r = ((r << 8) | (ml >> 24)) % p;
+        r = ((r << 8) | ((ml >> 16) & 255u)) % p;
+        r = ((r << 8) | ((ml >> 8) & 255u)) % p;
+        r = ((r << 8) | (ml & 255u)) % p;
+"""
+_MOD_WIDE = """
+        uint r = (uint)(mixed % (ulong)(uint)head_sizes[h]);
+"""
+
+# One thread per (position, n-gram order): mix once, one modulus per head.
 _IDS_SRC = """
-    uint h = thread_position_in_grid.x;
+    uint g = thread_position_in_grid.x;
     uint pos = thread_position_in_grid.y;
-    if (h >= (uint)HEADS || pos >= (uint)N_POS) return;
-""" + _HASH_SRC + """
-    out[pos * (uint)HEADS + h] = (int)row;
+    if (g >= (uint)ORDERS || pos >= (uint)N_POS) return;
+    uint n = g + 2u;
+""" + _MIX_SRC + """
+    for (uint k = 0u; k < (uint)HPN; ++k) {
+        uint h = g * (uint)HPN + k;
+        MODULO
+        out[pos * (uint)HEADS + h] = (int)(r + (uint)head_offsets[h]);
+    }
 """
 
+# One thread per (position, head): mix, modulus, copy the row.
 _LOOKUP_SRC = """
     uint h = thread_position_in_grid.x;
     uint pos = thread_position_in_grid.y;
     if (h >= (uint)HEADS || pos >= (uint)N_POS) return;
-""" + _HASH_SRC + """
-    uint src = row * (uint)DIM;
-    uint dst = (pos * (uint)HEADS + h) * (uint)DIM;
-    for (uint d = 0u; d < (uint)DIM; ++d) out[dst + d] = table[src + d];
+    uint n = h / (uint)HPN + 2u;
+""" + _MIX_SRC + """
+    {
+        MODULO
+        uint src = (r + (uint)head_offsets[h]) * (uint)DIM;
+        uint dst = (pos * (uint)HEADS + h) * (uint)DIM;
+        for (uint d = 0u; d < (uint)DIM; ++d) out[dst + d] = table[src + d];
+    }
 """
 
 _NAMES = ["ids", "mult_lo", "mult_hi", "head_sizes", "head_offsets"]
 _kernels: dict = {}
+_SMALL_P_MAX = 1 << 24
 
 
-def _kernel(kind: str):
-    k = _kernels.get(kind)
+def _kernel(kind: str, small: bool):
+    k = _kernels.get((kind, small))
     if k is None:
+        src = _LOOKUP_SRC if kind == "lookup" else _IDS_SRC
         k = mx.fast.metal_kernel(
-            name=f"metalgrad_ngram_{kind}",
+            name=f"metalgrad_ngram_{kind}_{'p24' if small else 'p32'}",
             input_names=_NAMES + (["table"] if kind == "lookup" else []),
             output_names=["out"],
-            source=_LOOKUP_SRC if kind == "lookup" else _IDS_SRC)
-        _kernels[kind] = k
+            source=src.replace("MODULO", _MOD_SMALL if small else _MOD_WIDE))
+        _kernels[(kind, small)] = k
     return k
 
 
 def _template(spec: NGramHash, n_pos: int, t_len: int):
     return [("HEADS", spec.heads), ("HPN", spec.heads_per_ngram), ("N_POS", n_pos),
-            ("T_LEN", t_len), ("EOS", spec.eos_token_id)]
+            ("T_LEN", t_len), ("EOS", spec.eos_token_id),
+            ("ORDERS", spec.ngram_size - 1)]
+
+
+def _small(spec: NGramHash) -> bool:
+    return max(spec.head_sizes) <= _SMALL_P_MAX
 
 
 def ngram_ids(input_ids: mx.array, spec: NGramHash) -> mx.array:
     """Table rows of every position and head: ``(B, T) -> (B, T, heads)`` int32."""
     b, t = input_ids.shape
     ids = input_ids.astype(mx.int32).reshape(-1)
-    (out,) = _kernel("ids")(
+    orders = spec.ngram_size - 1
+    (out,) = _kernel("ids", _small(spec))(
         inputs=[ids, *spec._arrays()], template=_template(spec, b * t, t),
-        grid=(spec.heads, b * t, 1), threadgroup=(spec.heads, 1, 1),
+        grid=(orders, b * t, 1), threadgroup=(orders, 1, 1),
         output_shapes=[(b * t * spec.heads,)], output_dtypes=[mx.int32])
     return out.reshape(b, t, spec.heads)
 
@@ -216,7 +251,7 @@ def _lookup_metal(input_ids: mx.array, table: mx.array, spec: NGramHash) -> mx.a
     b, t = input_ids.shape
     dim = table.shape[1]
     ids = input_ids.astype(mx.int32).reshape(-1)
-    (out,) = _kernel("lookup")(
+    (out,) = _kernel("lookup", _small(spec))(
         inputs=[ids, *spec._arrays(), table],
         template=_template(spec, b * t, t) + [("DIM", dim)],
         grid=(spec.heads, b * t, 1), threadgroup=(spec.heads, 1, 1),
@@ -261,4 +296,43 @@ def ngram_embedding(input_ids: mx.array, table: mx.array, spec: NGramHash,
     return op(table)
 
 
-__all__ = ["NGramHash", "ngram_ids", "ngram_ids_numpy", "ngram_embedding"]
+# ── row-sparse training ──────────────────────────────────────────────────────
+#
+# `mx.grad` with respect to the table returns an array the size of the
+# table: allocating and zero-filling it is the whole cost of the backward
+# (8 ms for 3.2 M rows of 128 halves on an M3 Pro, against under 1 ms for
+# the forward), and at Qwen4's 160 M rows it is 41 GB. A batch touches
+# only `positions * heads` rows, so train those rows alone: keep the
+# table frozen, give the rows the data touches a small trainable `delta`,
+# and fold it back into the table once at the end.
+
+def ngram_compact_rows(input_ids, spec: NGramHash) -> tuple[np.ndarray, np.ndarray]:
+    """Rows of the table that ``input_ids`` (any array-like ``(N, T)``,
+    e.g. a whole dataset) touches: ``(rows, inverse)`` with ``rows`` the
+    sorted unique row numbers and ``rows[inverse]`` the ``(N, T, heads)``
+    ids. CPU / NumPy; run it once in data preparation."""
+    ids = ngram_ids_numpy(np.asarray(input_ids), spec)
+    rows, inverse = np.unique(ids, return_inverse=True)
+    return rows, inverse.reshape(ids.shape).astype(np.int32)
+
+
+def ngram_embedding_delta(input_ids: mx.array, table: mx.array, delta: mx.array,
+                          inverse: mx.array, spec: NGramHash) -> mx.array:
+    """`ngram_embedding` of a frozen ``table`` plus a trainable ``delta``
+    over the touched rows only: ``table[ids] + delta[inverse]``, with
+    ``inverse`` the batch's slice of `ngram_compact_rows`'s second result.
+    No gradient reaches ``table``; the gradient on ``delta`` has the
+    size of ``delta``."""
+    idx = mx.stop_gradient(ngram_ids(input_ids, spec))
+    b, t, h = idx.shape
+    rows = mx.stop_gradient(table)[idx] + delta[inverse].astype(table.dtype)
+    return rows.reshape(b, t, h * table.shape[1])
+
+
+def ngram_merge_delta(table: mx.array, rows, delta: mx.array) -> mx.array:
+    """The table with ``delta`` added to its ``rows`` (one copy of the table)."""
+    return table.at[mx.array(np.asarray(rows))].add(delta.astype(table.dtype))
+
+
+__all__ = ["NGramHash", "ngram_ids", "ngram_ids_numpy", "ngram_embedding",
+           "ngram_compact_rows", "ngram_embedding_delta", "ngram_merge_delta"]

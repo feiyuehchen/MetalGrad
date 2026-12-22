@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """Top-k and hashed n-gram embedding: Metal kernels against MLX ops.
 
-Min of 8 runs after 3 warm-ups, each run evaluated to completion.
-Shapes are the Qwen4-35B-A3B ones: 8 of 256 experts per token, 512 key
-blocks per query, 16 heads x 128 dims per position (the table here is
-small: the real one has 160 M rows).
+The variants of one case are timed interleaved (A, B, C, A, B, C, ...),
+min of 30 after 3 warm-ups, each call evaluated to completion. At these
+sizes (0.2-3 ms) a min of 8 taken variant by variant moved by 2x between
+runs on a desktop in use; interleaving puts the drift on every variant
+alike. `floor` is an elementwise op on the same input: what any GPU
+call costs here.
+
+Shapes are the Qwen4-35B-A3B ones where there is one: 8 of 256 experts
+per token, 512 key blocks per query, 16 heads x 128 dims per position
+(the table here has 3.2 M rows; the real one 160 M).
 """
 from __future__ import annotations
 
@@ -13,19 +19,26 @@ import time
 import mlx.core as mx
 import numpy as np
 
-from metalgrad.ops import NGramHash, ngram_embedding, ngram_ids, topk
-from metalgrad.ops.topk import topk_indices_mx
+from metalgrad.ops import (
+    NGramHash, ngram_compact_rows, ngram_embedding, ngram_embedding_delta, ngram_ids, topk,
+)
 
 
-def bench(fn, n=8, warm=3):
-    for _ in range(warm):
-        mx.eval(fn())
-    best = float("inf")
-    for _ in range(n):
-        t0 = time.perf_counter()
-        mx.eval(fn())
-        best = min(best, time.perf_counter() - t0)
-    return best * 1e6
+def ab(fns: dict, rounds: int = 30, warm: int = 3) -> dict:
+    for f in fns.values():
+        for _ in range(warm):
+            mx.eval(f())
+    best = {k: float("inf") for k in fns}
+    for _ in range(rounds):
+        for k, f in fns.items():
+            t0 = time.perf_counter()
+            mx.eval(f())
+            best[k] = min(best[k], time.perf_counter() - t0)
+    return {k: v * 1e6 for k, v in best.items()}
+
+
+def show(name: str, r: dict):
+    print(f"{name}\n    " + "  ".join(f"{k} {v:.0f}" for k, v in r.items()))
 
 
 def ngram_ids_mx(ids, spec):
@@ -54,36 +67,55 @@ def ngram_ids_mx(ids, spec):
 
 def main():
     rng = np.random.default_rng(0)
-    print(f"{'case':46s} {'metal':>9s} {'mlx':>9s}  ratio (mlx / metal)")
-    for name, shape, k in (("router: top-8 of 256, 4096 tokens", (4096, 256), 8),
-                           ("indexer: top-512 of 2048, 2048 queries", (2048, 2048), 512)):
+    print("times in microseconds\n\n== top-k indices (unsorted) ==")
+    for name, shape, k in (("4 of 64, 8192 rows", (8192, 64), 4),
+                           ("router: 8 of 256, 4096 rows", (4096, 256), 8),
+                           ("64 of 512, 4096 rows", (4096, 512), 64),
+                           ("128 of 1024, 2048 rows", (2048, 1024), 128),
+                           ("indexer: 512 of 2048, 2048 rows", (2048, 2048), 512),
+                           ("2048 of 16384, 256 rows", (256, 16384), 2048),
+                           ("sampling: 50 of 32000, 64 rows", (64, 32000), 50)):
         x = mx.array(rng.standard_normal(shape).astype(np.float32))
-        a = bench(lambda: topk(x, k, sorted=False)[1])
-        b = bench(lambda: topk_indices_mx(x, k))
-        print(f"{name:46s} {a:8.0f}u {b:8.0f}u  {b / a:.2f}x   (indices, unsorted)")
-        a = bench(lambda: topk(x, k))
-        b = bench(lambda: topk(x, k, impl='mx'))
-        print(f"{'  values + indices, sorted':46s} {a:8.0f}u {b:8.0f}u  {b / a:.2f}x")
+        mx.eval(x)
+        r = ab({"metal": lambda: topk(x, k, sorted=False, impl="metal")[1],
+                "mx.argpartition": lambda: topk(x, k, sorted=False, impl="mx")[1],
+                "floor": lambda: x * 1})
+        show(f"{name}   (mlx / metal = {r['mx.argpartition'] / r['metal']:.2f}x)", r)
 
+    print("\n== hashed n-gram embedding ==")
     spec = NGramHash.build(vocab_size=248320, ngram_size=3, heads_per_ngram=8,
                            vocab_size_base=200_000, eos_token_id=248044)
-    ids = mx.array(rng.integers(0, 248320, (4, 2048)))
-    same = bool(mx.all(ngram_ids(ids, spec) == ngram_ids_mx(ids, spec).astype(mx.int32)))
-    a = bench(lambda: ngram_ids(ids, spec))
-    b = bench(lambda: ngram_ids_mx(ids, spec))
-    print(f"{'n-gram ids, 4 x 2048 tokens, 16 heads':46s} {a:8.0f}u {b:8.0f}u  {b / a:.2f}x   (equal: {same})")
+    for shape in ((4, 2048), (8, 16384)):
+        ids_np = rng.integers(0, 248320, shape)
+        ids = mx.array(ids_np)
+        same = bool(mx.all(ngram_ids(ids, spec) == ngram_ids_mx(ids, spec).astype(mx.int32)))
+        r = ab({"metal": lambda: ngram_ids(ids, spec), "mlx int64": lambda: ngram_ids_mx(ids, spec),
+                "floor": lambda: ids + 1})
+        show(f"ids, {shape[0]} x {shape[1]} tokens, 16 heads (equal: {same}; "
+             f"mlx / metal = {r['mlx int64'] / r['metal']:.2f}x)", r)
+
     table = mx.random.normal((spec.table_rows(512), 128)).astype(mx.float16)
+    ids_np = rng.integers(0, 248320, (4, 2048))
+    ids = mx.array(ids_np)
     mx.eval(table)
-    g = bench(lambda: ngram_embedding(ids, table, spec))
-    f = bench(lambda: ngram_embedding(ids, table, spec, impl="fused"))
-    m = bench(lambda: table[ngram_ids_mx(ids, spec)].reshape(4, 2048, -1))
-    print(f"{'n-gram embedding forward (3.2 M-row table)':46s} gather {g:.0f}u, fused {f:.0f}u, mlx {m:.0f}u")
+    show("lookup forward, 4 x 2048 tokens, 3.2 M-row fp16 table",
+         ab({"gather": lambda: ngram_embedding(ids, table, spec),
+             "fused": lambda: ngram_embedding(ids, table, spec, impl="fused"),
+             "mlx": lambda: table[ngram_ids_mx(ids, spec)].reshape(4, 2048, -1)}))
+
     cot = mx.random.normal((4, 2048, 16 * 128)).astype(mx.float16)
-    for impl in ("gather", "fused"):
-        fn = mx.grad(lambda t: mx.sum(ngram_embedding(ids, t, spec, impl=impl) * cot))
-        print(f"{'  forward + backward to the table, ' + impl:46s} {bench(lambda: fn(table)):8.0f}u")
-    fn = mx.grad(lambda t: mx.sum(t[ngram_ids_mx(ids, spec)].reshape(4, 2048, -1) * cot))
-    print(f"{'  forward + backward to the table, mlx':46s} {bench(lambda: fn(table)):8.0f}u")
+    rows, inverse = ngram_compact_rows(ids_np, spec)
+    inv = mx.array(inverse)
+    delta = mx.zeros((len(rows), 128), dtype=mx.float16)
+    mx.eval(cot, inv, delta)
+    dense = mx.grad(lambda t: mx.sum(ngram_embedding(ids, t, spec) * cot))
+    dense_mx = mx.grad(lambda t: mx.sum(t[ngram_ids_mx(ids, spec)].reshape(4, 2048, -1) * cot))
+    sparse = mx.grad(lambda d: mx.sum(ngram_embedding_delta(ids, table, d, inv, spec) * cot))
+    r = ab({"dense grad (metal ids)": lambda: dense(table),
+            "dense grad (mlx)": lambda: dense_mx(table),
+            "row-sparse delta": lambda: sparse(delta)}, rounds=12)
+    show(f"forward + backward to the table ({len(rows)} of {table.shape[0]} rows touched; "
+         f"dense / sparse = {r['dense grad (metal ids)'] / r['row-sparse delta']:.1f}x)", r)
 
 
 if __name__ == "__main__":

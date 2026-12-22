@@ -25,7 +25,7 @@ Public API:
       QLoRA + SFT / DPO / PPO trainers for small causal LMs.
 """
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 from metalgrad.differentiable import differentiable
 

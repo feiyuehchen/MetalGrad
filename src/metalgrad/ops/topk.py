@@ -1,6 +1,5 @@
-"""Top-k selection along the last axis, with a Metal kernel as one
-of two implementations (the default is `mx.argpartition`, which
-measured faster; see `topk`).
+"""Top-k selection along the last axis: a Metal kernel for long rows,
+`mx.argpartition` for short ones (see `topk` for the rule).
 
 The two places a Qwen4-style model needs it:
 
@@ -8,10 +7,10 @@ The two places a Qwen4-style model needs it:
   * the sparse-attention indexer: the best key blocks per query, with
     masked candidates reported as -1 (`topk(..., mask_neg_inf=True)`).
 
-One GPU thread per row. It finds the k-th largest value by radix select
-over an order-preserving integer key (4 histogram passes, whatever k
-is), then writes the entries above that threshold and fills up with
-ties in index order. So the selected *set* is deterministic,
+32 GPU threads (one SIMD group) per row. They find the k-th largest
+value by a 4-bit-per-pass search over an order-preserving integer key
+(8 counting passes, whatever k is), then write the entries above that
+threshold and fill up with ties in index order. So the selected *set* is deterministic,
 lowest index first among equal values, as a stable sort would give.
 
 Only indices come from the kernel; values are gathered from the input
@@ -29,52 +28,61 @@ from __future__ import annotations
 import mlx.core as mx
 
 _TOPK_SRC = """
-    uint row = thread_position_in_grid.x;
+    // 32 lanes (one SIMD group) per row; lane l owns the contiguous
+    // chunk [l*N/32, (l+1)*N/32). Depth per lane is 9 passes over N/32
+    // elements, so latency does not grow with N the way a
+    // one-thread-per-row scan does.
+    uint row = thread_position_in_grid.y;
+    uint lane = thread_position_in_threadgroup.x;
     if (row >= (uint)ROWS) return;
     uint base = row * (uint)N;
     uint obase = row * (uint)K;
+    uint lo = (lane * (uint)N) / 32u;
+    uint hi = ((lane + 1u) * (uint)N) / 32u;
 
-    // k-th largest key by radix select: 4 passes of 8 bits, each a
-    // 256-bin histogram of the keys that still match the prefix
+    // k-th largest key, 4 bits per pass: the largest T with
+    // count(key >= T) >= K. Each lane histograms its chunk into 16 bins
+    // relative to the bits already fixed; bins are summed across lanes.
     uint thr = 0u;
-    uint need = (uint)K;
-    for (uint pass = 0u; pass < 4u; ++pass) {
-        uint shift = 24u - 8u * pass;
-        uint himask = pass == 0u ? 0u : (0xFFFFFFFFu << (shift + 8u));
-        uint hist[256];
-        for (uint j = 0u; j < 256u; ++j) hist[j] = 0u;
-        for (uint i = 0u; i < (uint)N; ++i) {
+    for (uint pass = 0u; pass < 8u; ++pass) {
+        uint shift = 28u - 4u * pass;
+        uint h[16];
+        for (uint j = 0u; j < 16u; ++j) h[j] = 0u;
+        for (uint i = lo; i < hi; ++i) {
             uint b = as_type<uint>(float(x[base + i]));
             uint key = (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
-            if ((key & himask) == thr) hist[(key >> shift) & 255u] += 1u;
+            if (key >= thr) h[min((key - thr) >> shift, 15u)] += 1u;
         }
         uint acc = 0u;
-        uint bucket = 255u;
-        for (; bucket > 0u; --bucket) {
-            if (acc + hist[bucket] >= need) break;
-            acc += hist[bucket];
+        uint pick = 0u;
+        for (int c = 15; c >= 1; --c) {
+            acc += simd_sum(h[c]);
+            if (pick == 0u && acc >= (uint)K) pick = (uint)c;
         }
-        need -= acc;
-        thr |= bucket << shift;
+        thr += pick << shift;
     }
 
-    uint o = 0u;
-    for (uint i = 0u; i < (uint)N && o < (uint)K; ++i) {
-        float v = float(x[base + i]);
-        uint b = as_type<uint>(v);
+    // entries above the threshold first (lane order = index order),
+    // then ties in index order until K slots are filled
+    uint g = 0u, t = 0u;
+    for (uint i = lo; i < hi; ++i) {
+        uint b = as_type<uint>(float(x[base + i]));
+        uint key = (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+        g += key > thr ? 1u : 0u;
+        t += key == thr ? 1u : 0u;
+    }
+    uint o = simd_prefix_exclusive_sum(g);
+    uint ot = simd_sum(g) + simd_prefix_exclusive_sum(t);
+    for (uint i = lo; i < hi; ++i) {
+        uint b = as_type<uint>(float(x[base + i]));
         uint key = (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
         if (key > thr) { idx[obase + o] = (int)i; o += 1u; }
+        else if (key == thr) { if (ot < (uint)K) idx[obase + ot] = (int)i; ot += 1u; }
     }
-    for (uint i = 0u; i < (uint)N && o < (uint)K; ++i) {
-        float v = float(x[base + i]);
-        uint b = as_type<uint>(v);
-        uint key = (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
-        if (key == thr) { idx[obase + o] = (int)i; o += 1u; }
-    }
-    for (; o < (uint)K; ++o) idx[obase + o] = 0;       // only reachable with NaNs
 """
 
 _kernel = None
+AUTO_METAL_MIN_N = 512
 
 
 def _topk_indices(x2d: mx.array, k: int) -> mx.array:
@@ -86,7 +94,7 @@ def _topk_indices(x2d: mx.array, k: int) -> mx.array:
     rows, n = x2d.shape
     (idx,) = _kernel(
         inputs=[x2d], template=[("ROWS", rows), ("N", n), ("K", k)],
-        grid=(rows, 1, 1), threadgroup=(min(rows, 256), 1, 1),
+        grid=(32, rows, 1), threadgroup=(32, 1, 1),
         output_shapes=[(rows, k)], output_dtypes=[mx.int32])
     return idx
 
@@ -94,11 +102,15 @@ def _topk_indices(x2d: mx.array, k: int) -> mx.array:
 def topk_indices_mx(x: mx.array, k: int) -> mx.array:
     """The same selection with MLX ops (`mx.argpartition`); set order is
     unspecified. Baseline for the benchmark and a reference for tests."""
-    return mx.argpartition(-x, kth=k - 1, axis=-1)[..., :k].astype(mx.int32)
+    n = x.shape[-1]
+    if k == n:
+        return mx.broadcast_to(mx.arange(n, dtype=mx.int32), x.shape)
+    # ascending partition, take the tail: no negated copy of the input
+    return mx.argpartition(x, kth=n - k, axis=-1)[..., n - k:].astype(mx.int32)
 
 
 def topk(x: mx.array, k: int, *, sorted: bool = True, mask_neg_inf: bool = False,
-         impl: str = "mx") -> tuple[mx.array, mx.array]:
+         impl: str = "auto") -> tuple[mx.array, mx.array]:
     """Largest ``k`` entries along the last axis: ``(values, indices)``.
 
     ``k`` is clamped to the axis length. Gradients flow to ``x`` through
@@ -107,22 +119,27 @@ def topk(x: mx.array, k: int, *, sorted: bool = True, mask_neg_inf: bool = False
     value is ``-inf`` is returned as -1 (its value stays ``-inf``).
     NaNs are not supported.
 
-    impl="mx" (default) selects with `mx.argpartition`, which is the
-    faster of the two on an M3 Pro (`scripts/bench_topk_ngram.py`).
-    impl="metal" uses the kernel: about 0.6-0.75x the speed, but which
-    of several equal values is kept is defined (lowest index first).
+    impl="auto" (default) picks by the axis length, from interleaved
+    timings on an M3 Pro (`scripts/bench_topk_ngram.py`): the Metal
+    kernel from ``AUTO_METAL_MIN_N`` entries per row up, where it is
+    1.1-2.1x faster than `mx.argpartition`, and `mx.argpartition` below,
+    where it is equal (256 per row) or ahead (0.8x at 64). impl="metal" / "mx"
+    force one. Only the kernel defines which of several equal values is
+    kept (lowest index first).
     """
     n = x.shape[-1]
     k = min(int(k), n)
     if k < 1:
         raise ValueError("k must be >= 1")
+    if impl == "auto":
+        impl = "metal" if n >= AUTO_METAL_MIN_N else "mx"
     if impl == "metal":
         flat = mx.stop_gradient(x).astype(mx.float32).reshape(-1, n)
         idx = _topk_indices(flat, k).reshape(*x.shape[:-1], k)
     elif impl == "mx":
         idx = topk_indices_mx(mx.stop_gradient(x), k)
     else:
-        raise ValueError(f"impl must be 'metal' or 'mx', got {impl!r}")
+        raise ValueError(f"impl must be 'auto', 'metal' or 'mx', got {impl!r}")
     idx = mx.stop_gradient(idx)
     values = mx.take_along_axis(x, idx, axis=-1)
     if sorted and k > 1:
@@ -135,7 +152,7 @@ def topk(x: mx.array, k: int, *, sorted: bool = True, mask_neg_inf: bool = False
 
 
 def topk_router(logits: mx.array, k: int, *, norm: bool = False,
-                impl: str = "mx") -> tuple[mx.array, mx.array]:
+                impl: str = "auto") -> tuple[mx.array, mx.array]:
     """MoE routing: softmax over experts in float32, keep the ``k``
     largest probabilities, optionally renormalise them to sum to 1.
 

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-23
+
+Each Qwen4 component profiled and reworked (M3 Pro, interleaved min of 30).
+
+### Changed
+- `topk` kernel: 32 threads per row with SIMD-group sums instead of one
+  serial thread per row. 512 of 2048: 2440 -> 880 us, 1.5x faster than
+  `mx.argpartition` (2.1x at 16384 per row); equal at 256, 0.8x at 64
+- `topk(impl="auto")` is the default: the kernel from 512 entries per
+  row, `mx.argpartition` below; the MLX path no longer negates its input
+- `ngram_ids`: one thread per n-gram order, 32-bit folded modulus for
+  head sizes up to 2^24. 3.3-6.2x over MLX int64 ops (was 2x)
+- `scripts/bench_topk_ngram.py`: interleaved timing with a dispatch
+  floor; the 0.4.0 top-k figures were partly measurement noise
+
+### Added
+- `ngram_compact_rows`, `ngram_embedding_delta`, `ngram_merge_delta`:
+  train only the touched rows of the n-gram table (4.3x over the dense
+  table gradient at 3.2 M rows, independent of the table size)
+
 ## [0.4.0] - 2026-12-23
 
 ### Added

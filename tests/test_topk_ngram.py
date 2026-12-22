@@ -10,7 +10,9 @@ import numpy as np
 import pytest
 
 from metalgrad.ops import NGramHash, ngram_embedding, ngram_ids, topk, topk_router
-from metalgrad.ops.ngram_embedding import ngram_ids_numpy
+from metalgrad.ops.ngram_embedding import (
+    ngram_compact_rows, ngram_embedding_delta, ngram_ids_numpy, ngram_merge_delta,
+)
 
 IMPLS = ["metal", "mx"]
 
@@ -133,7 +135,10 @@ def test_constants_are_those_of_qwen4_35b():
 @pytest.mark.parametrize("kw", [QWEN4, dict(vocab_size=500, ngram_size=4, heads_per_ngram=3,
                                            vocab_size_base=97, eos_token_id=7),
                                 dict(vocab_size=60000, ngram_size=2, heads_per_ngram=5,
-                                     vocab_size_base=1000, eos_token_id=0, layer_index=3)])
+                                     vocab_size_base=1000, eos_token_id=0, layer_index=3),
+                                # head sizes above 2^24: the 64-bit modulus path
+                                dict(vocab_size=1000, ngram_size=3, heads_per_ngram=2,
+                                     vocab_size_base=40_000_000, eos_token_id=1)])
 def test_ids_match_numpy_including_eos_boundaries(kw):
     spec = NGramHash.build(**kw)
     rng = np.random.default_rng(0)
@@ -192,6 +197,18 @@ def test_embedding_gradient_is_a_scatter_add(impl):
     assert np.abs(want).max() > 1 and np.allclose(np.array(g), want, atol=1e-4)
 
 
+def test_fused_lookup_on_the_wide_modulus_path():
+    spec = NGramHash.build(vocab_size=1000, ngram_size=2, heads_per_ngram=1,
+                           vocab_size_base=17_000_000, eos_token_id=1)
+    assert max(spec.head_sizes) > 2 ** 24
+    ids = np.random.default_rng(3).integers(0, 1000, (2, 16))
+    # the row number in two float32-exact columns (float32 is exact only to 2^24)
+    r = mx.arange(spec.total_rows, dtype=mx.int32)
+    table = mx.stack([r >> 12, r & 4095], axis=1).astype(mx.float32)
+    out = np.array(ngram_embedding(mx.array(ids), table, spec, impl="fused")).astype(np.int64)
+    assert np.array_equal(out[..., 0] * 4096 + out[..., 1], ngram_ids_numpy(ids, spec)[..., 0])
+
+
 def test_embedding_rejects_a_short_table_and_bad_impl():
     spec = _small()
     ids = mx.array([[1, 2, 3]])
@@ -199,3 +216,34 @@ def test_embedding_rejects_a_short_table_and_bad_impl():
         ngram_embedding(ids, mx.zeros((spec.total_rows - 1, 4)), spec)
     with pytest.raises(ValueError, match="impl"):
         ngram_embedding(ids, mx.zeros((spec.total_rows, 4)), spec, impl="cpu")
+
+
+# ── row-sparse training of the table ─────────────────────────────────────────
+
+def test_compact_rows_and_delta_training_equal_dense_training():
+    spec = _small(vocab_size_base=53)
+    rng = np.random.default_rng(4)
+    ids = rng.integers(0, 500, (3, 24))
+    table = mx.array(rng.standard_normal((spec.table_rows(), 5)).astype(np.float32))
+    cot = mx.array(rng.standard_normal((3, 24, spec.heads * 5)).astype(np.float32))
+
+    rows, inverse = ngram_compact_rows(ids, spec)
+    want = ngram_ids_numpy(ids, spec)
+    assert np.array_equal(rows, np.unique(want)) and np.array_equal(rows[inverse], want)
+    assert len(rows) < spec.table_rows()
+
+    delta = mx.zeros((len(rows), 5))
+    out = ngram_embedding_delta(mx.array(ids), table, delta, mx.array(inverse), spec)
+    assert np.array_equal(np.array(out), np.array(ngram_embedding(mx.array(ids), table, spec)))
+
+    # the gradient on the compact delta is the dense table gradient, restricted to the touched rows
+    g_delta = mx.grad(lambda d: mx.sum(
+        ngram_embedding_delta(mx.array(ids), table, d, mx.array(inverse), spec) * cot))(delta)
+    g_dense = mx.grad(lambda t: mx.sum(ngram_embedding(mx.array(ids), t, spec) * cot))(table)
+    assert np.allclose(np.array(g_delta), np.array(g_dense)[rows], atol=1e-5)
+    untouched = np.setdiff1d(np.arange(spec.table_rows()), rows)
+    assert not np.array(g_dense)[untouched].any()
+
+    # one SGD step on the delta, merged, is one SGD step on the table
+    merged = ngram_merge_delta(table, rows, -0.1 * g_delta)
+    assert np.allclose(np.array(merged), np.array(table - 0.1 * g_dense), atol=1e-6)
