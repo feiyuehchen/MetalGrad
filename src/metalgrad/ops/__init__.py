@@ -1,16 +1,19 @@
-"""Pre-built differentiable ops.
+"""Pre-built ops for training on Apple Silicon.
 
-Each module here ships:
+Three kinds, chosen per op by measurement (`scripts/bench_vs_mlx_fast.py`):
 
-  * A forward implementation. v0.1 ops wrap `mx` baselines so we can
-    validate the framework end-to-end. Future versions swap individual
-    forwards for fast custom Metal kernels — the `.vjp` does not change.
-  * An explicit VJP, written in mx ops so it participates in autograd.
-  * A gradcheck test in `tests/`.
+  * Metal-kernel forward + explicit VJP where that beats the best MLX
+    formulation: `cross_entropy`, `cross_entropy_per_token`,
+    `kl_div_logits`, `group_norm`, `adaln`.
+  * `mx.compile`-fused forward (+ closed-form VJP): the GLU activations
+    and the small losses.
+  * Thin re-exports where MLX is already at the hardware limit:
+    `rms_norm`, `layer_norm` (`mx.fast.*`; `impl="metal"` selects the
+    kernel version), `matmul`, the convs, `attention`, RoPE.
 
 Import like:
 
-    from metalgrad.ops import matmul, rms_norm
+    from metalgrad.ops import cross_entropy, rms_norm
 """
 from metalgrad.ops.matmul import matmul
 from metalgrad.ops.rms_norm import rms_norm

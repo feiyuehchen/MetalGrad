@@ -25,7 +25,10 @@ the full last axis. T_groups (= T * G total rows) replaces T as the
 row dimension.
 
 Requires C/G divisible by 32 so one SIMD covers one group's channels.
-For other shapes we fall back to mx ops.
+For other shapes the forward is `mx.fast.layer_norm` over the grouped
+view. The backward always goes through that formulation (its VJP is
+native), so forward + backward costs the same as composing mx.fast ops
+while the forward alone keeps the kernel's 3.3x.
 """
 from __future__ import annotations
 
@@ -127,42 +130,25 @@ def _group_norm_fast(x: mx.array, weight: mx.array, bias: mx.array,
     return y_flat.reshape(orig_shape)
 
 
-def _group_norm_mx(x: mx.array, weight: mx.array, bias: mx.array,
-                   num_groups: int, eps: float) -> mx.array:
-    """Pure mx fallback / reference for the VJP."""
-    orig_shape = x.shape
-    C = orig_shape[-1]
-    new_shape = orig_shape[:-1] + (num_groups, C // num_groups)
-    x_r = x.reshape(new_shape)
-    mean = mx.mean(x_r, axis=-1, keepdims=True)
-    var = mx.mean((x_r - mean) * (x_r - mean), axis=-1, keepdims=True)
-    norm = (x_r - mean) * mx.rsqrt(var + eps)
-    norm = norm.reshape(orig_shape)
+def _group_norm_ref(x, weight, bias, num_groups, eps):
+    """Reference built on `mx.fast.layer_norm` over the (..., G, C/G)
+    view. Used for the backward and for shapes the kernel does not
+    take. Its VJP is native: forward + backward measured 2.2x faster
+    than with a backward through a plain mean/var chain (M3 Pro,
+    (4, 512, 1024), G=8)."""
+    G = int(num_groups)
+    shape = x.shape
+    grouped = x.reshape(shape[:-1] + (G, shape[-1] // G))
+    norm = mx.fast.layer_norm(grouped, None, None, float(eps)).reshape(shape)
     return norm * weight + bias
 
 
-@differentiable
+@differentiable(reference=_group_norm_ref)
 def _group_norm_inner(x, weight, bias, num_groups, eps):
-    C = x.shape[-1]
     G = int(num_groups)
-    CPG = C // G
-    if CPG % 32 == 0 and x.ndim >= 2:
+    if (x.shape[-1] // G) % 32 == 0 and x.ndim >= 2:
         return _group_norm_fast(x, weight, bias, G, float(eps))
-    return _group_norm_mx(x, weight, bias, G, float(eps))
-
-
-@_group_norm_inner.vjp
-def _group_norm_vjp(primals, cotangent, output):
-    x, weight, bias, num_groups, eps = primals
-    gy = cotangent
-    G = int(num_groups)
-    e = float(eps)
-
-    def _ref(xx, ww, bb):
-        return _group_norm_mx(xx, ww, bb, G, e)
-
-    _, (gx, gw, gb) = mx.vjp(_ref, [x, weight, bias], [gy])
-    return gx, gw, gb, None, None
+    return _group_norm_ref(x, weight, bias, G, eps)
 
 
 def group_norm(x: mx.array, weight: mx.array, bias: mx.array,

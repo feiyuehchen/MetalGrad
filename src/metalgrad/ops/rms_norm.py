@@ -150,8 +150,26 @@ def _rms_norm_vjp(primals, cotangent, output):
     return gx, gw, None
 
 
-def rms_norm(x: mx.array, weight: mx.array, eps: float = 1e-6) -> mx.array:
-    return _rms_norm_inner(x, weight, eps)
+def rms_norm(x: mx.array, weight: mx.array, eps: float = 1e-6,
+             *, impl: str = "fast") -> mx.array:
+    """RMSNorm over the last axis: ``x * rsqrt(mean(x^2) + eps) * weight``.
+
+    impl:
+      "fast"  (default) `mx.fast.rms_norm`, MLX's own fused kernel with
+              a native backward. Measured on an M3 Pro (mlx 0.31.2,
+              FP32): the Metal kernel below is at parity on the forward
+              (0.95x) and 2.6x slower on forward + backward, so the
+              built-in is the training path.
+      "metal" the `mx.fast.metal_kernel` forward with the closed-form
+              `mx.compile` backward: the worked example of the
+              `@differentiable` pattern. Needs C % 32 == 0, else it
+              falls back to mx ops.
+    """
+    if impl == "fast":
+        return mx.fast.rms_norm(x, weight, eps)
+    if impl == "metal":
+        return _rms_norm_inner(x, weight, eps)
+    raise ValueError(f"impl must be 'fast' or 'metal', got {impl!r}")
 
 
 __all__ = ["rms_norm"]

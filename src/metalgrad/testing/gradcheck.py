@@ -1,7 +1,9 @@
-"""Finite-difference gradient checker.
+"""Gradient checkers.
 
-Validates that `mx.grad(fn)` matches numerical gradients within tolerance.
-This is the CI gate: every op we ship must pass `gradcheck`.
+`gradcheck` validates that `mx.grad(fn)` matches numerical gradients
+within tolerance; `vjp_check` compares an op with a reference written
+in mx ops (outputs and gradients, exact to rounding). Every op we ship
+must pass both.
 
 Usage:
 
@@ -115,4 +117,82 @@ def gradcheck(fn,
     # Reached here = every sampled element passes.
 
 
-__all__ = ["gradcheck"]
+def _rel_err(a: mx.array, b: mx.array) -> float:
+    a = a.astype(mx.float32)
+    b = b.astype(mx.float32)
+    return float(mx.abs(a - b).max()) / max(float(mx.abs(b).max()), 1e-9)
+
+
+def vjp_check(op,
+              reference,
+              inputs: Sequence,
+              *,
+              argnums: Sequence[int] | None = None,
+              rtol: float = 1e-5,
+              seed: int = 0) -> dict[str, float]:
+    """Check an op against a reference written in mx ops.
+
+    Compares the outputs, then the gradients of `sum(output * c)` for a
+    random cotangent `c`, so every output element takes part (a plain
+    `sum` or `sum(y**2)` hides sign and scale errors that cancel).
+    This is the check finite differences cannot give: it is exact to
+    FP32 rounding, and it works in FP16 / BF16 where a finite
+    difference is pure noise.
+
+    Args:
+      op, reference: callables taking `*inputs`; one array or a
+                tuple / list of arrays out.
+      inputs:   positional arguments (arrays and Python scalars).
+      argnums:  inputs to differentiate. Default = floating-point arrays.
+      rtol:     bound on `max|a - b| / max|b|`, per output and gradient.
+      seed:     seed of the random cotangent.
+
+    Returns the measured relative errors, keyed `out{i}` / `grad{i}`.
+    Raises AssertionError naming the first quantity over `rtol`.
+    """
+    inputs = list(inputs)
+    if argnums is None:
+        argnums = [i for i, a in enumerate(inputs)
+                   if isinstance(a, mx.array) and mx.issubdtype(a.dtype, mx.floating)]
+    argnums = tuple(argnums)
+
+    def as_list(out):
+        return list(out) if isinstance(out, (tuple, list)) else [out]
+
+    out_o, out_r = as_list(op(*inputs)), as_list(reference(*inputs))
+    if len(out_o) != len(out_r):
+        raise AssertionError(f"op returns {len(out_o)} outputs, reference {len(out_r)}")
+    errs: dict[str, float] = {}
+    rng = np.random.default_rng(seed)
+    cots = []
+    for i, (o, r) in enumerate(zip(out_o, out_r)):
+        if o.shape != r.shape:
+            raise AssertionError(f"output {i}: shape {o.shape} != reference {r.shape}")
+        errs[f"out{i}"] = _rel_err(o, r)
+        if errs[f"out{i}"] > rtol:
+            raise AssertionError(
+                f"vjp_check FAIL: output {i} rel err {errs[f'out{i}']:.2e} > rtol={rtol:.0e}")
+        cots.append(mx.array(rng.standard_normal(o.shape).astype(np.float32)))
+
+    def loss_of(fn):
+        def loss(*args):
+            return sum(mx.sum(o.astype(mx.float32) * c)
+                       for o, c in zip(as_list(fn(*args)), cots))
+        return loss
+
+    g_o = mx.grad(loss_of(op), argnums=argnums)(*inputs)
+    g_r = mx.grad(loss_of(reference), argnums=argnums)(*inputs)
+    if len(argnums) == 1:
+        g_o, g_r = (g_o,), (g_r,)
+    for arg_i, a, b in zip(argnums, g_o, g_r):
+        if a.shape != b.shape:
+            raise AssertionError(f"grad {arg_i}: shape {a.shape} != reference {b.shape}")
+        errs[f"grad{arg_i}"] = _rel_err(a, b)
+        if errs[f"grad{arg_i}"] > rtol:
+            raise AssertionError(
+                f"vjp_check FAIL: grad of arg {arg_i} rel err "
+                f"{errs[f'grad{arg_i}']:.2e} > rtol={rtol:.0e}")
+    return errs
+
+
+__all__ = ["gradcheck", "vjp_check"]

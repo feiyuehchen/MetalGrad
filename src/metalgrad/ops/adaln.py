@@ -22,9 +22,11 @@ Two layout conventions:
 The kernel handles both by treating x as (B, R, C) where R = product of
 all spatial axes.
 
-Backward: same canonical LayerNorm-with-affine formula as our
-`layer_norm` op, except γ is the per-batch `(1 + scale)`. We re-use
-mx.compile to fuse the elementwise chain.
+Backward: `mx.vjp` of the same function written on `mx.fast.layer_norm`
+(affineless) plus the modulation, whose VJP is native. Forward +
+backward then costs the same as composing mx.fast ops, and the forward
+alone keeps the kernel's 2.2x. Shapes with C % 32 != 0 use that
+formulation for the forward too.
 
 API:
     y = adaln(x, scale, shift, eps=1e-5)
@@ -128,39 +130,22 @@ def _adaln_fast(x: mx.array, scale: mx.array, shift: mx.array,
     return y_flat.reshape(orig_shape)
 
 
-def _adaln_mx(x: mx.array, scale: mx.array, shift: mx.array,
-              eps: float) -> mx.array:
-    """Pure mx reference, also used in the VJP (mx.vjp on this chain)."""
-    # Broadcast scale/shift from (B, C) to x's shape with mid axes unsqueezed.
-    extra = x.ndim - 2          # number of spatial axes (T or H,W,...)
+def _adaln_ref(x, scale, shift, eps):
+    """Reference built on `mx.fast.layer_norm` (affineless). Used for
+    the backward and for shapes the kernel does not take. Its VJP is
+    native: forward + backward measured 2.7x faster than with a backward
+    through a plain mean/var chain (M3 Pro, (4, 1024, 1152))."""
+    extra = x.ndim - 2
     target_shape = (scale.shape[0],) + (1,) * extra + (scale.shape[-1],)
-    s = scale.reshape(target_shape)
-    sh = shift.reshape(target_shape)
-    mean = mx.mean(x, axis=-1, keepdims=True)
-    var = mx.mean((x - mean) * (x - mean), axis=-1, keepdims=True)
-    norm = (x - mean) * mx.rsqrt(var + eps)
-    return norm * (1.0 + s) + sh
+    norm = mx.fast.layer_norm(x, None, None, float(eps))
+    return norm * (1.0 + scale.reshape(target_shape)) + shift.reshape(target_shape)
 
 
-@differentiable
+@differentiable(reference=_adaln_ref)
 def _adaln_inner(x, scale, shift, eps):
-    C = x.shape[-1]
-    if C % 32 == 0 and x.ndim >= 2:
+    if x.shape[-1] % 32 == 0 and x.ndim >= 2:
         return _adaln_fast(x, scale, shift, float(eps))
-    return _adaln_mx(x, scale, shift, float(eps))
-
-
-@_adaln_inner.vjp
-def _adaln_vjp(primals, cotangent, output):
-    x, scale, shift, eps = primals
-    gy = cotangent
-    e = float(eps)
-
-    def _ref(xx, ss, sh):
-        return _adaln_mx(xx, ss, sh, e)
-
-    _, (gx, gscale, gshift) = mx.vjp(_ref, [x, scale, shift], [gy])
-    return gx, gscale, gshift, None
+    return _adaln_ref(x, scale, shift, eps)
 
 
 def adaln(x: mx.array, scale: mx.array, shift: mx.array,

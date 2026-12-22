@@ -166,9 +166,27 @@ def _layer_norm_vjp(primals, cotangent, output):
     return gx, gw, gb, None
 
 
-def layer_norm(x: mx.array, weight: mx.array, bias: mx.array,
-               eps: float = 1e-5) -> mx.array:
-    return _layer_norm_inner(x, weight, bias, eps)
+def layer_norm(x: mx.array, weight: mx.array | None, bias: mx.array | None,
+               eps: float = 1e-5, *, impl: str = "fast") -> mx.array:
+    """LayerNorm over the last axis.
+
+    impl:
+      "fast"  (default) `mx.fast.layer_norm`, MLX's own fused kernel
+              with a native backward; `weight` / `bias` may be None.
+              Measured on an M3 Pro (mlx 0.31.2, FP32): the Metal
+              kernel below is at 0.86-0.94x on the forward and 3.1-3.3x
+              slower on forward + backward.
+      "metal" the `mx.fast.metal_kernel` forward with the closed-form
+              `mx.compile` backward (needs `weight` and `bias`, and
+              C % 32 == 0, else it falls back to mx ops).
+    """
+    if impl == "fast":
+        return mx.fast.layer_norm(x, weight, bias, eps)
+    if impl == "metal":
+        if weight is None or bias is None:
+            raise ValueError("impl='metal' needs both weight and bias")
+        return _layer_norm_inner(x, weight, bias, eps)
+    raise ValueError(f"impl must be 'fast' or 'metal', got {impl!r}")
 
 
 __all__ = ["layer_norm"]
