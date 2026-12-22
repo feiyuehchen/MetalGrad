@@ -486,7 +486,7 @@ intact; it is not a claim about voice quality.
 
 ## Qwen4 building blocks: top-k and hashed n-gram embedding
 
-Two pieces of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+Pieces of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
 (December 2026) as ops, each with a Metal kernel. The model itself is not
 ported: its checkpoint is 123 GB, of which the n-gram table alone is
 160 M rows × 128 (41 GB in bf16), and does not fit an 18 GB machine.
@@ -530,17 +530,20 @@ what any GPU call costs at that size:
 
 | top-k indices | Metal | `mx.argpartition` | floor | Metal is |
 |---|---|---|---|---|
-| 4 of 64, 8192 rows | 962 | 768 | 191 | 0.80× |
-| router: 8 of 256, 4096 rows | 927 | 915 | 234 | 0.99× |
-| 64 of 512, 4096 rows | 731 | 804 | 261 | 1.10× |
-| 128 of 1024, 2048 rows | 761 | 925 | 274 | 1.22× |
-| indexer: 512 of 2048, 2048 rows | 880 | 1347 | 409 | 1.53× |
-| 2048 of 16384, 256 rows | 1554 | 3274 | 386 | 2.11× |
-| sampling: 50 of 32000, 64 rows | 1430 | 1914 | 261 | 1.34× |
+| 4 of 64, 8192 rows | 166 | 349 | 136 | 2.10× |
+| router: 8 of 256, 4096 rows | 297 | 611 | 255 | 2.06× |
+| 64 of 512, 4096 rows | 814 | 850 | 321 | 1.04× |
+| 128 of 1024, 2048 rows | 747 | 947 | 306 | 1.27× |
+| indexer: 512 of 2048, 2048 rows | 979 | 1457 | 428 | 1.49× |
+| 2048 of 16384, 256 rows | 1783 | 3378 | 477 | 1.89× |
+| sampling: 50 of 32000, 64 rows | 1538 | 2061 | 342 | 1.34× |
 
-`topk(impl="auto")`, the default, uses the kernel from 512 entries per
-row and `mx.argpartition` below. For Qwen4 that means the MoE router
-stays on MLX (no gain to be had at 256) and the indexer uses the kernel.
+(Run of v0.6.0. The first two rows use the small-k kernel added in that
+version; with the earlier kernel they were 0.80× and 0.99×.)
+
+`topk(impl="auto")`, the default, uses a kernel from 512 entries per
+row, and for k ≤ 8 on rows up to 1024; `mx.argpartition` for the rest
+(short rows with a larger k).
 
 | hashed n-gram embedding | Metal | MLX ops | Metal is |
 |---|---|---|---|
@@ -593,15 +596,84 @@ interleaved, min of 10, ms):
 | forward | 5.8 | 29.6 | 5.1× |
 | forward + gradient to the input | 11.0 | 55.8 | 5.1× |
 
-The real width (hidden 2048, 1.6 GB of expert weights) was not measured:
-the one attempt was started with 7 % of memory free and had to be
-stopped, and the script now refuses to start below 15 %.
+At Qwen4's real width (`--hidden 2048`: hidden 2048, expert width 512,
+1.6 GB of expert weights; 77 % of memory free at the start):
 
-Not done: the router at 256 entries sits at about 4× the floor in both
-top-k implementations, so a different algorithm (not a faster kernel of
-the same kind) would be needed to move it; packed-sequence boundaries of
-the reference n-gram layer; the indexer's key compression and group
-selection; a Metal kernel for the dispatch itself (it is two MLX matmuls).
+| | bucketed | loop over experts | |
+|---|---|---|---|
+| forward | 20.8 | 82.4 | 4.0× |
+| forward + gradient to the input | 37.1 | 129.3 | 3.5× |
+
+The script refuses to start below 15 % free memory (a first attempt at
+this size, started at 7 %, hung and had to be stopped).
+
+### Router, sparse-attention indexer, packed sequences
+
+```python
+from metalgrad.ops import (
+    compression_counts, compression_groups, indexer_scores, indexer_select, indexer_mask,
+)
+counts = compression_counts(padding_mask)                      # (B, L + 1) valid-token counts
+groups, tail = compression_groups(keys, counts, 4)             # (B, G, 4, D), unfinished group
+k = pooled_and_normalised(groups)                              # the model's own layers
+idx = indexer_select(q, k, counts, budget=2048, group_size=4)  # (B, Q, 2051) positions, -1 = none
+mask = indexer_mask(indexer_scores(q, k), counts, 2048, 4)     # (B, Q, L) bool, same selection
+out = mx.fast.scaled_dot_product_attention(Q, K, V, scale=s, mask=mask[:, None])
+
+rows = ngram_ids(packed_ids, spec, seq_idx=seq_idx)            # several sequences in one row
+```
+
+- **Indexer.** Each query attends to a budget of past tokens. Keys are
+  pooled in groups of 4 valid tokens, the query scores the groups that
+  are complete before it, keeps the best 512, and adds its own
+  unfinished group. `compression_groups` lays the tokens out (padding
+  skipped, continuation with a `tail` for decoding in steps,
+  differentiable); the selection is one Metal kernel, 32 threads per
+  query, that masks, runs the top-k threshold search and writes token
+  positions (`select_compression_indices` / `indexer_select`) or the
+  attention mask row itself (`indexer_mask`). Packed rows
+  (`packed_compression_counts`) keep sequences apart.
+- **Router.** k ≤ 8 on rows up to 1024 has its own kernel: every lane
+  keeps a sorted list of its chunk's best k, then k rounds merge the
+  lanes. The result is sorted, so `topk_router` is that kernel, one
+  gather and a softmax over the selected logits.
+- **`seq_idx=`** on `ngram_ids` / `ngram_embedding`: n-grams stop at a
+  change of sequence id as they do at an `eos`.
+
+Checked against `transformers` 5.28.0.dev0: `prepare_compression_groups`
+(groups and tails identical, also in two steps), `select_compression_indices`
+(same selected sets and identical tails on plain, padded, over-budget,
+packed and cached inputs; the kernel does not return groups in score
+order), `build_selection_mask`, `create_compression_mask` (padded and
+packed), the `Qwen4MoeTextQSAIndexer` module with random weights and the
+model's rotary embedding (same sets for every query), and the n-gram
+layer with `seq_idx` (ids identical).
+
+`scripts/bench_indexer.py` (same machine and method, µs):
+
+| | Metal | MLX ops | floor | Metal is |
+|---|---|---|---|---|
+| sorted top-8 of 256, 512 rows | 140 | 248 | 129 | 1.8× |
+| sorted top-8 of 256, 4096 rows | 259 | 643 | 259 | 2.5× |
+| whole router (weights + indices), 4096 rows | 376 | 795 | | 2.1× |
+| indexer indices, 4096 queries × 1024 groups, budget 2048 | 1480 | 7593 | 480 | 5.1× |
+| indexer mask, same | 1554 | 11796 (indices, then scatter) | 480 | 7.6× |
+| indexer indices, 8192 queries × 2048 groups | 3976 | 18829 | 1492 | 4.7× |
+| indexer mask, same | 5127 | 31185 | 1492 | 6.1× |
+| n-gram ids, 8 × 16384 tokens, with `seq_idx` | 806 | | | 1.02× the time without (792) |
+
+In the indexer the top-k itself was never the cost (1.0–1.5 ms): the
+MLX-op version spends its time in the dozen array operations around it
+(masking, sorting 512 groups per query, expanding to 2051 positions,
+mapping ranks to positions, scattering into the mask), which the kernel
+does per query in registers. Scoring (`indexer_scores`, one matmul:
+3.4 ms at 4096 queries, 12.8 ms at 8192) is now the larger part of a
+layer's indexer.
+
+Not done: the model itself (above); a Metal kernel for the dispatch (it
+is two MLX matmuls) and for the scoring matmul; the static-cache form of
+the counts (a negative prefix on a 2-D mask) is handled by the same
+arithmetic but was only compared with the reference in its 1-D packed form.
 
 ## Higher-level convenience APIs
 

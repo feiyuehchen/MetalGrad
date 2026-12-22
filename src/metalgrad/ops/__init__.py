@@ -35,6 +35,11 @@ from metalgrad.ops.rope import (
 from metalgrad.ops.adaln import adaln
 from metalgrad.ops.topk import topk, topk_router
 from metalgrad.ops.moe import moe_dispatch
+from metalgrad.ops.indexer import (
+    compression_counts, packed_compression_counts, compression_groups,
+    indexer_scores, select_compression_indices, indexer_select, indexer_mask,
+    selection_mask,
+)
 from metalgrad.ops.ngram_embedding import (
     NGramHash, ngram_ids, ngram_embedding,
     ngram_compact_rows, ngram_embedding_delta, ngram_merge_delta,
@@ -47,6 +52,9 @@ from metalgrad.ops.losses_extra import (
 from metalgrad.ops.position import sinusoidal_pe
 
 __all__ = [
+    "compression_counts", "packed_compression_counts", "compression_groups",
+    "indexer_scores", "select_compression_indices", "indexer_select", "indexer_mask",
+    "selection_mask",
     "topk", "topk_router", "moe_dispatch", "NGramHash", "ngram_ids", "ngram_embedding",
     "ngram_compact_rows", "ngram_embedding_delta", "ngram_merge_delta",
     "matmul", "rms_norm",

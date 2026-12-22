@@ -2,12 +2,14 @@
 """MoE expert dispatch with Qwen4-35B-A3B's routing (256 experts, 8 per
 token), fp16, random routing.
 
-    python scripts/bench_moe.py [--hidden 1024] [tokens ...]
+    python scripts/bench_moe.py [--hidden 1024] [--experts 256] [tokens ...]
 
 The default width is half of Qwen4's (hidden 1024, expert width 256:
 0.4 GB of expert weights) so the run fits beside a desktop in use;
-`--hidden 2048` is the real layer (1.6 GB). The script refuses to start
-when macOS reports less than 15 % free memory.
+`--hidden 2048` is the real layer (1.6 GB). `--hidden 2048 --experts 64`
+with a quarter of the tokens keeps the real width and the real load per
+expert in 0.4 GB. The script refuses to start when macOS reports less
+than 15 % free memory.
 
 Variants timed interleaved, min of 10 after 2 warm-ups:
   bucket  `moe_dispatch`: pairs bucketed by expert, two batched matmuls
@@ -63,12 +65,17 @@ def main():
         at = args.index("--hidden")
         H = int(args[at + 1]); I = H // 4
         del args[at:at + 2]
+    if "--experts" in args:
+        global E
+        at = args.index("--experts")
+        E = int(args[at + 1])
+        del args[at:at + 2]
     tokens = [int(a) for a in args] or [512]
     level = int(subprocess.run(["sysctl", "-n", "kern.memorystatus_level"],
                                capture_output=True, text=True).stdout or 100)
     if level < 15:
         raise SystemExit(f"free memory {level} %: not starting (needs >= 15 %)")
-    print(f"hidden {H}, expert width {I}, free memory {level} %")
+    print(f"hidden {H}, expert width {I}, {E} experts, free memory {level} %")
     mx.random.seed(0)
     gate_up = (mx.random.normal((E, 2 * I, H)) * 0.02).astype(mx.float16)
     down = (mx.random.normal((E, H, I)) * 0.02).astype(mx.float16)

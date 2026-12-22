@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-23
+
+### Added
+- `ops.indexer`: the sparse-attention indexer of Qwen4.
+  `compression_counts` / `packed_compression_counts`, `compression_groups`
+  (key grouping with padding, packed rows and a tail for decoding in
+  steps; differentiable), `indexer_scores`, `select_compression_indices`
+  / `indexer_select` (token positions per query) and `indexer_mask` (the
+  attention mask directly), `selection_mask`. The selection is one Metal
+  kernel: 4.7-5.1x over the same arithmetic in MLX ops for the indices,
+  6.1-7.6x for the mask (4096-8192 queries). Same groups, tails, sets
+  and masks as `transformers` 5.28.0.dev0, including the
+  `Qwen4MoeTextQSAIndexer` module
+- `topk`: a kernel for k <= 8 on rows up to 1024 (per-lane insertion,
+  then a merge; sorted output). The MoE router's top-8 of 256 goes from
+  equal to `mx.argpartition` to 2.1-2.5x faster
+- `ngram_ids(..., seq_idx=)` / `ngram_embedding(..., seq_idx=)`:
+  packed-sequence boundaries, identical to the reference
+- `scripts/bench_indexer.py`, `tests/test_indexer.py`;
+  `scripts/bench_moe.py --experts`
+
+### Changed
+- `topk(impl="auto")` also uses a kernel for small k on short rows
+- `topk_router(norm=True)` takes the softmax of the selected logits only
+  (equal to renormalising the gathered probabilities)
+- MoE dispatch measured at Qwen4's real width: 4.0x forward, 3.5x
+  forward + gradient over the per-expert loop
+
 ## [0.5.0] - 2026-12-23
 
 ### Added

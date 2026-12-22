@@ -66,6 +66,14 @@
   reference implementation with the real config. The model itself
   (123 GB) is out of reach of the development machine and is not ported.
 
+## v0.6 — shipped
+
+- **Qwen4, the remaining pieces as ops**: MoE dispatch (v0.5), the
+  sparse-attention indexer (key grouping, fused selection and mask
+  kernels), a small-k top-k kernel for the router, packed sequences in
+  the n-gram hash. All compared with the reference implementation
+  without weights.
+
 ## Later (not committed)
 
 - PyTorch + MPS backend via `torch.autograd.Function`, sharing the

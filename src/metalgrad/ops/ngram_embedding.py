@@ -25,8 +25,9 @@ the row in one pass, no index tensor). The backward of the lookup is a
 scatter-add of the cotangent into the table through `mx` indexing.
 
 Decoding in steps: pass the previous ``ngram_size - 1`` tokens as
-``context``. Not covered: packed-sequence boundaries (``seq_idx``) of the
-reference.
+``context``. Several sequences packed into one row: pass ``seq_idx``
+(one id per position); a change of id starts a new document, as an
+``eos`` does.
 """
 from __future__ import annotations
 
@@ -125,7 +126,7 @@ _MIX_SRC = """
     bool alive = true;                            // no eos crossed yet
     for (uint j = 1u; j < n; ++j) {
         int tok = EOS;
-        if (alive && t >= j) {
+        if (alive && t >= j SAME_SEQ) {
             tok = ids[pos - j];
             if (tok == EOS) alive = false;        // tokens before an eos are another document
         } else {
@@ -182,20 +183,23 @@ _LOOKUP_SRC = """
 """
 
 _NAMES = ["ids", "mult_lo", "mult_hi", "head_sizes", "head_offsets"]
+# packed rows: the token at pos-j is context only if no sequence starts in (pos-j, pos]
+_SAME_SEQ = "&& seq[pos - j + 1u] == seq[pos - j]"
 _kernels: dict = {}
 _SMALL_P_MAX = 1 << 24
 
 
-def _kernel(kind: str, small: bool):
-    k = _kernels.get((kind, small))
+def _kernel(kind: str, small: bool, packed: bool = False):
+    k = _kernels.get((kind, small, packed))
     if k is None:
         src = _LOOKUP_SRC if kind == "lookup" else _IDS_SRC
+        src = src.replace("MODULO", _MOD_SMALL if small else _MOD_WIDE)
         k = mx.fast.metal_kernel(
-            name=f"metalgrad_ngram_{kind}_{'p24' if small else 'p32'}",
-            input_names=_NAMES + (["table"] if kind == "lookup" else []),
+            name=f"metalgrad_ngram_{kind}_{'p24' if small else 'p32'}{'_packed' if packed else ''}",
+            input_names=_NAMES + (["seq"] if packed else []) + (["table"] if kind == "lookup" else []),
             output_names=["out"],
-            source=src.replace("MODULO", _MOD_SMALL if small else _MOD_WIDE))
-        _kernels[(kind, small)] = k
+            source=src.replace("SAME_SEQ", _SAME_SEQ if packed else ""))
+        _kernels[(kind, small, packed)] = k
     return k
 
 
@@ -210,27 +214,39 @@ def _small(spec: NGramHash) -> bool:
 
 
 def ngram_ids(input_ids: mx.array, spec: NGramHash,
-              context: mx.array | None = None) -> mx.array:
+              context: mx.array | None = None,
+              seq_idx: mx.array | None = None) -> mx.array:
     """Table rows of every position and head: ``(B, T) -> (B, T, heads)`` int32.
 
     ``context`` (B, C) holds the tokens that came just before
     ``input_ids`` (C >= ngram_size - 1 gives the full history), for
     decoding in steps: the result is that of the whole sequence, for the
-    last T positions. Without it the sequence starts at position 0."""
+    last T positions. Without it the sequence starts at position 0.
+
+    ``seq_idx`` (B, T) numbers the sequences packed into each row; where
+    it changes, a new document starts and n-grams do not reach back
+    across the change. The context belongs to the first sequence."""
     if context is not None:
+        c = context.shape[1]
         full = mx.concatenate([context.astype(mx.int32), input_ids.astype(mx.int32)], axis=1)
-        return ngram_ids(full, spec)[:, context.shape[1]:]
+        if seq_idx is not None:
+            seq_idx = mx.concatenate([mx.repeat(seq_idx[:, :1], c, axis=1), seq_idx], axis=1)
+        return ngram_ids(full, spec, seq_idx=seq_idx)[:, c:]
     b, t = input_ids.shape
     ids = input_ids.astype(mx.int32).reshape(-1)
     orders = spec.ngram_size - 1
-    (out,) = _kernel("ids", _small(spec))(
-        inputs=[ids, *spec._arrays()], template=_template(spec, b * t, t),
+    packed = seq_idx is not None
+    if packed and tuple(seq_idx.shape) != (b, t):
+        raise ValueError(f"seq_idx has shape {tuple(seq_idx.shape)}, input_ids {(b, t)}")
+    extra = [seq_idx.astype(mx.int32).reshape(-1)] if packed else []
+    (out,) = _kernel("ids", _small(spec), packed)(
+        inputs=[ids, *spec._arrays(), *extra], template=_template(spec, b * t, t),
         grid=(orders, b * t, 1), threadgroup=(orders, 1, 1),
         output_shapes=[(b * t * spec.heads,)], output_dtypes=[mx.int32])
     return out.reshape(b, t, spec.heads)
 
 
-def ngram_ids_numpy(input_ids, spec: NGramHash) -> np.ndarray:
+def ngram_ids_numpy(input_ids, spec: NGramHash, seq_idx=None) -> np.ndarray:
     """The same hash in NumPy int64, written the way the reference does
     it (shifted copies of the sequence). Independent of the kernel; for tests."""
     ids = np.asarray(input_ids, dtype=np.int64)
@@ -239,10 +255,15 @@ def ngram_ids_numpy(input_ids, spec: NGramHash) -> np.ndarray:
     eos_pos = np.where(ids == spec.eos_token_id, pos, -1)
     prev_incl = np.maximum.accumulate(eos_pos, axis=1)
     prev = np.concatenate([np.full((b, 1), -1), prev_incl[:, :-1]], axis=1)
+    start = prev + 1
+    if seq_idx is not None:
+        seq = np.asarray(seq_idx)
+        is_start = np.concatenate([np.zeros((b, 1), bool), seq[:, 1:] != seq[:, :-1]], axis=1)
+        start = np.maximum(start, np.maximum.accumulate(np.where(is_start, pos, 0), axis=1))
     shifted = [ids]
     for s in range(1, spec.ngram_size):
         src = np.clip(pos - s, 0, None)
-        valid = (pos[None, :] - (prev + 1) >= s) & (pos[None, :] - s >= 0)
+        valid = (pos[None, :] - start >= s) & (pos[None, :] - s >= 0)
         shifted.append(np.where(valid, ids[:, src], spec.eos_token_id))
     m = [np.int64(v) for v in spec.multipliers]
     blocks = []
@@ -270,7 +291,8 @@ def _lookup_metal(input_ids: mx.array, table: mx.array, spec: NGramHash) -> mx.a
 
 
 def ngram_embedding(input_ids: mx.array, table: mx.array, spec: NGramHash,
-                    *, impl: str = "gather", context: mx.array | None = None) -> mx.array:
+                    *, impl: str = "gather", context: mx.array | None = None,
+                    seq_idx: mx.array | None = None) -> mx.array:
     """``(B, T)`` token ids -> ``(B, T, heads * dim)`` concatenated rows
     of ``table`` (``(rows, dim)``, ``rows >= spec.total_rows``).
 
@@ -278,12 +300,12 @@ def ngram_embedding(input_ids: mx.array, table: mx.array, spec: NGramHash,
     impl="fused": hash and row copy in one kernel, no index tensor; its
         backward scatters the cotangent into the table.
     Both give the same values and the same gradient with respect to
-    ``table``. ``context``: see `ngram_ids` (always the gather path).
+    ``table``. ``context``, ``seq_idx``: see `ngram_ids` (always the gather path).
     """
     if table.shape[0] < spec.total_rows:
         raise ValueError(f"table has {table.shape[0]} rows, the hash needs {spec.total_rows}")
-    if impl == "gather" or (impl == "fused" and context is not None):
-        idx = mx.stop_gradient(ngram_ids(input_ids, spec, context))
+    if impl == "gather" or (impl == "fused" and (context is not None or seq_idx is not None)):
+        idx = mx.stop_gradient(ngram_ids(input_ids, spec, context, seq_idx))
         b, t, h = idx.shape
         return table[idx].reshape(b, t, h * table.shape[1])
     if impl != "fused":
