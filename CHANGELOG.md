@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
+### Added
+- `ops.ngram_ids`, `ops.ngram_embedding`, `ops.NGramHash`: the hashed
+  n-gram embedding lookup of Qwen4-35B-A3B. Metal kernel for the 64-bit
+  hash (2.0-2.2x over MLX int64 ops) and a fused hash + lookup kernel;
+  ids identical to `transformers` 5.28.0.dev0 with the real config
+- `ops.topk`, `ops.topk_router`: top-k along the last axis with
+  gradients, `-inf` masking, and the MoE softmax router. Two
+  implementations: `mx.argpartition` (default) and a radix-select Metal
+  kernel (`impl="metal"`, 0.4-0.7x the speed, defined tie rule)
+- `scripts/bench_topk_ngram.py`, `tests/test_topk_ngram.py` (126 -> 160 tests)
+
 ## [0.3.0] - 2026-12-22
 
 Looped transformers and a 2026 speech model for the fine-tuning stack,

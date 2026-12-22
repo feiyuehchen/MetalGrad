@@ -59,6 +59,13 @@
 4. Both were checked against the upstream implementations on downloaded
    checkpoints; the test suite itself still needs no download.
 
+## v0.4 — shipped
+
+- **Qwen4 building blocks**: `topk` / `topk_router` and the hashed
+  n-gram embedding (`ngram_ids`, `ngram_embedding`), checked against the
+  reference implementation with the real config. The model itself
+  (123 GB) is out of reach of the development machine and is not ported.
+
 ## Later (not committed)
 
 - PyTorch + MPS backend via `torch.autograd.Function`, sharing the

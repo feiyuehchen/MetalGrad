@@ -484,6 +484,60 @@ package as a custom voice and synthesised an unseen sentence (3.1 s)
 that Whisper base transcribed word for word. This shows the pipeline is
 intact; it is not a claim about voice quality.
 
+## Qwen4 building blocks: top-k and hashed n-gram embedding
+
+Two pieces of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+(December 2026) as ops, each with a Metal kernel. The model itself is not
+ported: its checkpoint is 123 GB, of which the n-gram table alone is
+160 M rows × 128 (41 GB in bf16), and does not fit an 18 GB machine.
+
+```python
+from metalgrad.ops import topk, topk_router, NGramHash, ngram_ids, ngram_embedding
+
+# MoE routing: 8 of 256 experts per token, renormalised
+weights, experts = topk_router(router_logits, 8, norm=True)
+# sparse-attention indexer: best key blocks per query, masked ones as -1
+_, blocks = topk(scores, 512, mask_neg_inf=True)
+
+spec = NGramHash.build(vocab_size=248320, ngram_size=3, heads_per_ngram=8,
+                       vocab_size_base=10_000_000, eos_token_id=248044)   # seed 1234
+rows = ngram_ids(input_ids, spec)                 # (B, T, 16) int32
+emb = ngram_embedding(input_ids, table, spec)     # (B, T, 16 * dim)
+```
+
+- **`ngram_ids` / `ngram_embedding`.** Bigram and trigram hashes of the
+  token ids (64-bit multiply and xor, one prime modulus per head), never
+  crossing an `eos`, then a lookup of 16 rows per position. `NGramHash`
+  derives the multipliers and primes the way the reference does.
+- **`topk` / `topk_router`.** Selection along the last axis; values are
+  gathered from the input, so gradients flow to the selected entries.
+  `impl="metal"` is a radix-select kernel with a defined choice among
+  equal values (lowest index first).
+
+Checked against `transformers` 5.28.0.dev0 with the real Qwen4-35B-A3B
+config and no weights: head sizes, offsets, multipliers and table length
+identical; n-gram ids identical on 4 × 300 tokens with `eos` boundaries;
+router indices identical and weights within 2.2e-5; the indexer's top-512
+selects the same sets as `select_topk_indices`.
+
+Against MLX ops (`scripts/bench_topk_ngram.py`; M3 Pro, 18 GB, macOS
+15.8.5, mlx 0.31.2, mains power; min of 8, three runs, µs):
+
+| case | Metal | MLX ops | Metal is |
+|---|---|---|---|
+| n-gram ids, 4 × 2048 tokens, 16 heads | 227–460 | 494–903 (int64 ops) | 2.0–2.2× faster |
+| n-gram embedding forward, 3.2 M-row fp16 table | 809–846 (`gather`), 914–917 (`fused`) | 1034–1232 | 1.2–1.5× faster |
+| … forward + backward to the table | 8078–8212, 8232–8386 | 8105–9450 | the same (the scatter into the table dominates) |
+| top-8 of 256, 4096 rows, indices | 940–1627 | 403–1095 (`mx.argpartition`) | 0.4–0.7× |
+| top-512 of 2048, 2048 rows, indices | 2355–2440 | 1594–1657 | 0.66–0.68× |
+
+So the n-gram hash earns its kernel and top-k does not: `topk` defaults
+to `impl="mx"`, and the Metal kernel is there for its tie rule or for
+further work. `ngram_embedding` defaults to the Metal hash followed by
+MLX indexing (`impl="gather"`); `impl="fused"` does hash and copy in one
+kernel and was not faster. The decode-time token cache and packed-sequence
+boundaries of the reference n-gram layer are not implemented.
+
 ## Higher-level convenience APIs
 
 - **`swiglu_ffn(x, W_gate_up, W_down, ...)`** — Llama-style SwiGLU FFN
@@ -542,7 +596,7 @@ gradcheck(lambda x, w: mx.sum(my_op(x, w) ** 2), [x, w], rtol=5e-2)
 vjp_check(my_op, my_op_mx, [x, w], rtol=1e-5)
 ```
 
-`uv run pytest` runs 126 tests in about 3 s:
+`uv run pytest` runs 160 tests in about 4 s:
 
 | file | covers |
 |---|---|
@@ -551,6 +605,7 @@ vjp_check(my_op, my_op_mx, [x, w], rtol=1e-5)
 | `tests/test_differentiable_reference.py` | `differentiable(reference=...)`, `vjp_check` (including that it rejects a VJP that is 0.1 % off), every norm path and shape class, half precision |
 | `tests/test_finetune.py` | LoRA / QLoRA, padding, SFT, DPO, PPO, gradient checkpointing, weight loader, on a random 2-layer model |
 | `tests/test_rope.py` | every RoPE variant against a NumPy rotation, offsets, half precision |
+| `tests/test_topk_ngram.py` | both top-k implementations and the n-gram hash against NumPy, `eos` boundaries, gradients, the Qwen4-35B constants |
 | `tests/test_looped.py` | `loopify` (exact at full rank, against an unrolled reference), per-loop adapters, checkpointing, Ouro-style exit gate and loader, quantized base, training |
 | `tests/test_tts.py` | Qwen3-TTS layout and label alignment, causality of both transformers, checkpoint round trip, LoRA training, merge and export |
 
