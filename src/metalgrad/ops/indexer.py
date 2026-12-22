@@ -114,14 +114,73 @@ def compression_groups(states: mx.array, counts: mx.array, group_size: int,
     return groups[:, :-1], groups[mx.arange(b), new]
 
 
-def indexer_scores(q: mx.array, k: mx.array) -> mx.array:
+# One SIMD group computes a tile of 16 queries x 32 groups as 8x8 blocks:
+# the products of one head stay in registers, are clipped at zero and
+# added to the tile's total, and only the total is written. As a matmul
+# followed by a reduction, the (queries, heads, groups) product goes out
+# to memory and back, which costs twice the matmul itself.
+_SCORE_SRC = """
+    uint tq = threadgroup_position_in_grid.x, tg = threadgroup_position_in_grid.y;
+    uint b = threadgroup_position_in_grid.z;
+    const device float* qb = q + (b * (uint)NQ + tq * 16u) * (uint)(H * D);
+    const device float* kb = k + (b * (uint)G + tg * 32u) * (uint)D;
+    simdgroup_float8x8 total[2][4];
+    for (uint i = 0u; i < 2u; ++i) for (uint j = 0u; j < 4u; ++j) total[i][j] = simdgroup_float8x8(0.0f);
+    for (uint h = 0u; h < (uint)H; ++h) {
+        simdgroup_float8x8 acc[2][4];
+        for (uint i = 0u; i < 2u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+        for (uint p = 0u; p < (uint)D; p += 8u) {
+            simdgroup_float8x8 a[2], c;
+            for (uint i = 0u; i < 2u; ++i)
+                simdgroup_load(a[i], qb + i * 8u * (uint)(H * D) + h * (uint)D + p, (ulong)(H * D));
+            for (uint j = 0u; j < 4u; ++j) {
+                simdgroup_load(c, kb + j * 8u * (uint)D + p, (ulong)D, ulong2(0, 0), true);
+                for (uint i = 0u; i < 2u; ++i) simdgroup_multiply_accumulate(acc[i][j], a[i], c, acc[i][j]);
+            }
+        }
+        for (uint i = 0u; i < 2u; ++i) for (uint j = 0u; j < 4u; ++j) {
+            thread auto& t = reinterpret_cast<thread float2&>(total[i][j]);
+            t += max(reinterpret_cast<thread float2&>(acc[i][j]), 0.0f);
+        }
+    }
+    device float* o = out + (b * (uint)NQ + tq * 16u) * (uint)G + tg * 32u;
+    for (uint i = 0u; i < 2u; ++i) for (uint j = 0u; j < 4u; ++j)
+        simdgroup_store(total[i][j], o + i * 8u * (uint)G + j * 8u, (ulong)G);
+"""
+
+
+def indexer_scores(q: mx.array, k: mx.array, *, impl: str = "metal") -> mx.array:
     """Score of every key group for every query.
 
     ``q`` (B, Q, H, D) query heads, ``k`` (B, G, D) pooled keys ->
-    ``(B, Q, G)`` float32: ``sum_h relu(q_h . k) / sqrt(D)``."""
+    ``(B, Q, G)`` float32: ``sum_h relu(q_h . k) / sqrt(D)``. Constants
+    for the gradient: a selection is not differentiable. impl="mx" is
+    one matmul and a sum (differentiable)."""
     b, nq, h, d = q.shape
-    s = q.astype(mx.float32).reshape(b, nq * h, d) @ k.astype(mx.float32).transpose(0, 2, 1)
-    return mx.maximum(s, 0).reshape(b, nq, h, -1).sum(axis=2) / math.sqrt(d)
+    if impl == "mx":
+        s = q.astype(mx.float32).reshape(b, nq * h, d) @ k.astype(mx.float32).swapaxes(1, 2)
+        return mx.maximum(s, 0).reshape(b, nq, h, -1).sum(axis=2) / math.sqrt(d)
+    if impl != "metal":
+        raise ValueError(f"impl must be 'metal' or 'mx', got {impl!r}")
+    g = k.shape[1]
+    pq, pg, pd = -nq % 16, -g % 32, -d % 8
+    q_ = mx.stop_gradient(q).astype(mx.float32)
+    k_ = mx.stop_gradient(k).astype(mx.float32)
+    if pq or pd:
+        q_ = mx.pad(q_, [(0, 0), (0, pq), (0, 0), (0, pd)])
+    if pg or pd:
+        k_ = mx.pad(k_, [(0, 0), (0, pg), (0, pd)])
+    if "score" not in _kernels:
+        _kernels["score"] = mx.fast.metal_kernel(
+            name="metalgrad_indexer_scores", input_names=["q", "k"], output_names=["out"],
+            source=_SCORE_SRC,
+            header="#include <metal_simdgroup_matrix>\nusing namespace metal;\n")
+    (out,) = _kernels["score"](
+        inputs=[q_, k_],
+        template=[("NQ", nq + pq), ("G", g + pg), ("H", h), ("D", d + pd)],
+        grid=((nq + pq) // 16 * 32, (g + pg) // 32, b), threadgroup=(32, 1, 1),
+        output_shapes=[(b, nq + pq, g + pg)], output_dtypes=[mx.float32])
+    return mx.stop_gradient(out[:, :nq, :g] / math.sqrt(d))
 
 
 # Shared by both kernels. A group the query may not see, or a score of
@@ -384,6 +443,13 @@ def selection_mask(indices: mx.array, kv_length: int) -> mx.array:
     return (hit[:, :kv_length] > 0).reshape(*lead, kv_length)
 
 
-__all__ = ["compression_counts", "packed_compression_counts", "compression_groups",
-           "indexer_scores", "select_compression_indices", "indexer_select", "indexer_mask",
-           "selection_mask"]
+__all__ = [
+    "compression_counts",
+    "compression_groups",
+    "indexer_mask",
+    "indexer_scores",
+    "indexer_select",
+    "packed_compression_counts",
+    "select_compression_indices",
+    "selection_mask",
+]

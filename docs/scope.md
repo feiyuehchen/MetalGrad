@@ -74,6 +74,12 @@
   the n-gram hash. All compared with the reference implementation
   without weights.
 
+## v0.7 — shipped
+
+- **Qwen4-MoE text model** on the ops above, plus the gated delta rule
+  (linear attention) with a kernel for each direction. Verified on small
+  random configurations; the 123 GB checkpoint does not fit here.
+
 ## Later (not committed)
 
 - PyTorch + MPS backend via `torch.autograd.Function`, sharing the

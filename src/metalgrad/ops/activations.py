@@ -27,12 +27,53 @@ import mlx.core as mx
 
 from metalgrad.differentiable import differentiable
 
-
 # Empirically, `mx.compile` on an elementwise op chain delivers ~2x
 # over unfused mx and beats a hand-rolled `mx.fast.metal_kernel` (which
 # pays extra wrapper overhead). For pure elementwise, MLX's own fusion
 # is the right tool — we just need to wrap it in @differentiable so
 # the user gets autograd plus the fused forward.
+
+
+# ─── gated units: kernels for use under mx.grad ─────────────────────────────
+#
+# Inside `mx.grad` / `mx.value_and_grad` MLX runs an `mx.compile`d function
+# uncompiled (it is fused only if the whole training step is compiled), so
+# a compiled backward there is a chain of separate elementwise kernels. A
+# Metal kernel is one dispatch either way.
+
+_UNIT = {
+    "swiglu": """
+        float s = 1.0f / (1.0f + exp(-x));
+        float f = s * x;
+        float df = s * (1.0f + x * (1.0f - s));
+    """,
+    "geglu": """
+        // Metal's tanh overflows to NaN for large arguments; it is 1 long before 20
+        float t = tanh(clamp(0.7978845608f * x * (1.0f + 0.044715f * x * x), -20.0f, 20.0f));
+        float f = 0.5f * x * (1.0f + t);
+        float df = 0.5f * (1.0f + t)
+                 + 0.5f * x * (1.0f - t * t) * 0.7978845608f * (1.0f + 0.134145f * x * x);
+    """,
+}
+_unit_kernels: dict = {}
+
+
+def _unit_grad(name, a, b, gy):
+    """(gy * b * f'(a), gy * f(a)) in one kernel."""
+    if name not in _unit_kernels:
+        _unit_kernels[name] = mx.fast.metal_kernel(
+            name=f"metalgrad_{name}_vjp", input_names=["a", "b", "gy"], output_names=["ga", "gb"],
+            source="uint i = thread_position_in_grid.x;\nfloat x = float(a[i]);\n" + _UNIT[name]
+            + "float g = float(gy[i]);\nga[i] = T(g * float(b[i]) * df);\ngb[i] = T(g * f);\n")
+    return _unit_kernels[name](
+        inputs=[a, b, gy], template=[("T", a.dtype)], grid=(a.size, 1, 1),
+        threadgroup=(min(a.size, 256), 1, 1), output_shapes=[a.shape, a.shape],
+        output_dtypes=[a.dtype, a.dtype])
+
+
+def _plain(a, b):
+    """The kernels take two arrays of one shape and dtype."""
+    return a.shape == b.shape and a.dtype == b.dtype and a.size > 0
 
 
 # ─── SwiGLU ──────────────────────────────────────────────────────────────────
@@ -49,21 +90,13 @@ def _swiglu_inner(a, b):
 
 @_swiglu_inner.vjp
 def _swiglu_vjp(primals, cotangent, output):
-    a, b = primals
-    gy = cotangent
-    sig = mx.sigmoid(a)
-    # d/da silu(a) = sigmoid(a) * (1 + a * (1 - sigmoid(a)))
-    d_silu = sig * (1 + a * (1 - sig))
-    silu_a = sig * a
-    ga = gy * b * d_silu
-    gb = gy * silu_a
-    return ga, gb
+    return _unit_grad("swiglu", *primals, cotangent)
 
 
 def swiglu(a: mx.array, b: mx.array) -> mx.array:
     """SwiGLU activation: silu(a) * b. Used between FFN matmuls in
     Llama, Mixtral, PaLM-style transformers. ~2× over unfused mx."""
-    return _swiglu_inner(a, b)
+    return _swiglu_inner(a, b) if _plain(a, b) else _swiglu_fused(a, b)
 
 
 # ─── GeGLU ───────────────────────────────────────────────────────────────────
@@ -84,19 +117,12 @@ def _geglu_inner(a, b):
 
 @_geglu_inner.vjp
 def _geglu_vjp(primals, cotangent, output):
-    a, b = primals
-    gy = cotangent
-
-    def _ref(aa, bb):
-        return _gelu(aa) * bb
-
-    _, (ga, gb) = mx.vjp(_ref, [a, b], [gy])
-    return ga, gb
+    return _unit_grad("geglu", *primals, cotangent)
 
 
 def geglu(a: mx.array, b: mx.array) -> mx.array:
     """GeGLU activation: gelu(a) * b."""
-    return _geglu_inner(a, b)
+    return _geglu_inner(a, b) if _plain(a, b) else _geglu_fused(a, b)
 
 
 # ─── SquaredReLU ─────────────────────────────────────────────────────────────
@@ -153,4 +179,4 @@ def log_sigmoid(x: mx.array) -> mx.array:
     return _log_sigmoid_inner(x)
 
 
-__all__ = ["swiglu", "geglu", "squared_relu", "log_sigmoid"]
+__all__ = ["geglu", "log_sigmoid", "squared_relu", "swiglu"]

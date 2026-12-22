@@ -1,32 +1,14 @@
-"""Scaling bench — rms_norm + layer_norm across realistic training shapes.
-
-Single shape per row, 5 iter min. Total ~5 sec on M3 Pro.
-
-Result on M3 Pro:
-
-  shape                 data MB   theo us  rms_norm  layer_norm
-  (4,  512, 1024)         8.4       112    2.59x      3.75x
-  (8,  512, 2048)        33.6       447    2.76x      5.82x
-  (4, 2048, 2048)        67.1       895    3.08x      6.33x
-  (8, 1024, 4096)       134.2      1790    3.76x      6.81x
-
-The trend: speedup grows with data size. mx evaluates intermediate
-tensors (mean, var, normalized) as separate kernels — its overhead
-scales linearly with intermediate count. Our register-tiled fused
-kernel does one read + one write regardless of shape, so as data
-grows, the relative win widens.
-
-At the largest shape we are at 60-67% of the 150 GB/s theoretical
-peak; mx is at 18-27% peak.
+"""Norm kernels (`impl="metal"`) at growing sizes, against the unfused mx
+chain and against `mx.fast`. Interleaved, min of 15; times in us. The
+bandwidth column is data read plus written over the kernel's time.
 """
 from __future__ import annotations
 
-import time
 import mlx.core as mx
 import numpy as np
+from bench_topk_ngram import ab
 
-from metalgrad.ops import rms_norm, layer_norm
-
+from metalgrad.ops import layer_norm, rms_norm
 
 SHAPES = [
     (4, 512, 1024),
@@ -34,16 +16,6 @@ SHAPES = [
     (4, 2048, 2048),
     (8, 1024, 4096),
 ]
-
-
-def tmin(fn, warm=3, iters=5):
-    for _ in range(warm):
-        y = fn(); mx.eval(y)
-    s = []
-    for _ in range(iters):
-        t0 = time.perf_counter(); y = fn(); mx.eval(y)
-        s.append((time.perf_counter() - t0) * 1000)
-    return min(s)
 
 
 def mx_rms(x, w, eps=1e-3):
@@ -59,7 +31,6 @@ def mx_ln(x, w, b, eps=1e-5):
 
 def main():
     rng = np.random.default_rng(0)
-    print(f"{'shape':<22} {'data MB':>8} {'theo us':>8}  rms-ours  rms-mx     spdup  ln-ours   ln-mx      spdup")
     for shape in SHAPES:
         B, T, C = shape
         x = mx.array(rng.standard_normal(shape).astype(np.float32) * 0.3)
@@ -67,17 +38,16 @@ def main():
         b = mx.array(0.05 * rng.standard_normal(C).astype(np.float32))
         mx.eval(x, w, b)
 
-        data_mb = B * T * C * 4 / 1e6
-        theo_us = data_mb * 2 / 150 * 1000  # read + write at 150 GB/s
-
-        t_r = tmin(lambda: rms_norm(x, w, 1e-3))
-        t_rm = tmin(lambda: mx_rms(x, w))
-        t_l = tmin(lambda: layer_norm(x, w, b, 1e-5))
-        t_lm = tmin(lambda: mx_ln(x, w, b))
-
-        print(f"{str(shape):<22} {data_mb:>8.1f} {theo_us:>7.0f}u  "
-              f"{t_r*1000:>6.0f}us  {t_rm*1000:>6.0f}us  {t_rm/t_r:>5.2f}x   "
-              f"{t_l*1000:>6.0f}us  {t_lm*1000:>6.0f}us  {t_lm/t_l:>5.2f}x")
+        gb = 2 * B * T * C * 4 / 1e9
+        for name, ours, chain, fast in (
+            ("rms_norm", lambda: rms_norm(x, w, 1e-3, impl="metal"), lambda: mx_rms(x, w),
+             lambda: mx.fast.rms_norm(x, w, 1e-3)),
+            ("layer_norm", lambda: layer_norm(x, w, b, 1e-5, impl="metal"), lambda: mx_ln(x, w, b),
+             lambda: mx.fast.layer_norm(x, w, b, 1e-5))):
+            r = ab({"kernel": ours, "chain": chain, "mx.fast": fast}, rounds=15)
+            print(f"{shape!s:<16} {name:<11}" + "".join(f"{k} {v:6.0f}  " for k, v in r.items())
+                  + f"chain/kernel {r['chain'] / r['kernel']:.2f}x  mx.fast/kernel "
+                  f"{r['mx.fast'] / r['kernel']:.2f}x  {gb / (r['kernel'] * 1e-6):.0f} GB/s")
 
 
 if __name__ == "__main__":

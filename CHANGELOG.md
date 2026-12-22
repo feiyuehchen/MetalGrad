@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-23
+
+### Added
+- `ops.gated_delta`: the Gated DeltaNet recurrence as a Metal kernel with
+  an adjoint kernel for the backward (state checkpointed every 16 steps).
+  Over the chunked form in MLX ops: 1.7-3.2x forward, 1.6-2.1x forward +
+  gradients, a third of the memory
+- `finetune.models.qwen4_moe`: the Qwen4-MoE text model, loader for both
+  checkpoint layouts, decoding in steps, LoRA. Logits within 3.1e-6 and
+  gradients within 1.0e-3 (relative) of `transformers` 5.28.0.dev0 on a
+  5-layer random configuration. Not run with released weights (123 GB)
+- `scripts/bench_table.py` (every row of the README op table),
+  `scripts/bench_gated_delta.py`; ruff configuration
+
+### Changed
+- `indexer_scores` is a Metal kernel (2.3-2.5x) and no longer
+  differentiable; `impl="mx"` keeps the old behaviour
+- `swiglu` / `geglu`: backward in one kernel, 1.8x / 2.2x over plain MLX
+  autograd in training. It was at parity: MLX does not fuse an
+  `mx.compile`d function inside `mx.grad`
+- README op table and scaling table re-measured with interleaved timing;
+  several v0.1 figures went down (RMSNorm kernel 2.6-3.8x -> 1.6-2.9x)
+- `scripts/bench_scaling.py` measures the Metal kernels again (it had
+  been timing `mx.fast` since v0.2)
+
+### Verified
+- Indexer counts in the static-cache form (2-D, negative prefix) against
+  the reference: groups, tails, selections and masks identical
+
 ## [0.6.0] - 2026-12-23
 
 ### Added

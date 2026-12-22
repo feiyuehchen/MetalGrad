@@ -16,8 +16,14 @@ import pytest
 
 from metalgrad.ops import NGramHash, ngram_embedding, ngram_ids, topk, topk_router
 from metalgrad.ops.indexer import (
-    compression_counts, compression_groups, indexer_scores, indexer_select,
-    indexer_mask, packed_compression_counts, select_compression_indices, selection_mask,
+    compression_counts,
+    compression_groups,
+    indexer_mask,
+    indexer_scores,
+    indexer_select,
+    packed_compression_counts,
+    select_compression_indices,
+    selection_mask,
 )
 from metalgrad.ops.ngram_embedding import ngram_ids_numpy
 
@@ -406,3 +412,33 @@ def test_packed_ngrams_with_context_and_embedding():
         assert np.array_equal(np.array(e), np.array(table)[whole].reshape(2, 12, -1))
     with pytest.raises(ValueError):
         ngram_ids(mx.array(row), spec, seq_idx=mx.array(seq[:, :5]))
+
+
+@pytest.mark.parametrize("shape", [(2, 37, 3, 20, 11), (1, 1, 4, 16, 70), (1, 48, 1, 8, 32)])
+def test_scoring_kernel_equals_the_matmul(shape):
+    b, nq, h, d, g = shape
+    q = mx.array(_rng(30).standard_normal((b, nq, h, d)).astype(np.float32))
+    k = mx.array(_rng(31).standard_normal((b, g, d)).astype(np.float32))
+    a, ref = np.array(indexer_scores(q, k)), np.array(indexer_scores(q, k, impl="mx"))
+    assert a.shape == (b, nq, g) and np.allclose(a, ref, atol=1e-5)
+    with pytest.raises(ValueError):
+        indexer_scores(q, k, impl="cpu")
+
+
+def test_static_counts_with_a_negative_prefix():
+    """Counts for a preallocated cache: a negative run in front of a 2-D
+    mask. Same choices as without it, positions in the longer cache."""
+    valid = np.ones((2, 30), dtype=np.int32)
+    valid[0, :5] = 0
+    plain = compression_counts(mx.array(valid))
+    static = mx.concatenate([mx.broadcast_to(mx.arange(-12, 0), (2, 12)), plain], axis=1)
+    x = mx.array(_rng(32).standard_normal((2, 30, 3)).astype(np.float32))
+    for a, b in zip(compression_groups(x, plain, G), compression_groups(x, static, G)):
+        assert np.array_equal(np.array(a), np.array(b))
+    scores = mx.array(_rng(33).standard_normal((2, 30, 8)).astype(np.float32))
+    for impl in ("metal", "mx"):
+        assert np.array_equal(np.array(select_compression_indices(scores, plain, 8, G, impl=impl)),
+                              np.array(select_compression_indices(scores, static, 8, G, impl=impl)))
+    mask = np.array(indexer_mask(scores, static, 8, G, kv_length=42))
+    assert np.array_equal(mask[..., :30], np.array(indexer_mask(scores, plain, 8, G)))
+    assert not mask[..., 30:].any()

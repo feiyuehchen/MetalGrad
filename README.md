@@ -82,26 +82,26 @@ from metalgrad.ops import (
 )
 ```
 
-| op | Forward | Backward | Technique |
+| op | Forward | Forward + backward | Technique |
 |---|---:|---:|---|
-| `rms_norm` | 1.0× | 1.0× | re-export of `mx.fast.rms_norm` since v0.2 (see [Against MLX's own fused ops](#against-mlxs-own-fused-ops)). `impl="metal"` selects the kernel: 2.6–3.8× over an unfused mx chain, but 0.86–0.95× of `mx.fast.rms_norm` forward and 0.35× forward + backward |
-| `layer_norm` | 1.0× | 1.0× | re-export of `mx.fast.layer_norm` since v0.2. `impl="metal"` selects the kernel: 3.0–6.8× over an unfused mx chain, 0.85–0.94× of `mx.fast.layer_norm` forward and 0.29× forward + backward |
-| **`swiglu`** | **2.33×** | — | `mx.compile`-fused `silu(a) * b` |
-| **`geglu`** | **6.51×** | — | `mx.compile`-fused `gelu(a) * b` (large because GELU itself fuses many subexprs) |
-| **`squared_relu`** | **1.76×** | — | `mx.compile`-fused `max(x, 0)²` |
-| **`cross_entropy`** | 0.65×‡ | **1.76×** | one-pass online softmax (Welford-style) forward + streaming fused-grad backward; **fwd + bwd combined 1.88×** (2.13× against `mlx.nn.losses.cross_entropy`). Options since v0.2: `ignore_index`, `label_smoothing`, `reduction`, `(..., V)` logits |
-| **`kl_div_logits`** | **3.35×** | (combined fwd+bwd **3.39×**) | two parallel online-softmax passes (pred & target) in one kernel + streaming fused-grad backward writing `(softmax(pred) − softmax(target))/N` directly |
-| **`mse`** | parity | parity | `mx.compile`-fused `mean((p − t)²)` with closed-form `2(p − t)/N` VJP — useful as named API for regression / diffusion training |
-| **`adaln`** | **1.8–6.0×** (1.8–2.2× over `mx.fast.layer_norm` + modulation) | parity with the mx.fast composition | affineless LayerNorm + `(1 + scale[batch, c]) · norm + shift[batch, c]` — DiT / FCDM block's per-batch modulation. Win grows with model size: DiT-XL `(B=4, T=1024, C=1152)` hits 5.95× over the unfused chain. Backward since v0.2: `mx.vjp` through `mx.fast.layer_norm`; forward + backward measured 2.7× faster than v0.1 at `(4,1024,1152)` |
-| **`adamw_step`** | **3.80×** (per-tensor) | — (no VJP; optimizer kernel) | fused AdamW: `(param, grad, m, v) → (new_param, new_m, new_v)` in one pass. Every training step uses this |
-| `ema_update` | parity | — | `α · ema + (1 − α) · param`. `mx.compile` already fuses; shipped as named API |
-| `clip_grad_norm` | (small bench win) | — | global L2 norm over a list of grad tensors + scale. One pass per grad tensor |
-| **`group_norm`** | **1.3-4.0×** (2.2–3.3× over `mx.fast.layer_norm` on the grouped view) | parity with the mx.fast composition | TG-cooperative reduction over `C/num_groups` channels per (B, T) row. Used by HuBERT / WavLM / data2vec feature extractors. Kernel needs `C/num_groups` divisible by 32; other shapes use `mx.fast.layer_norm` on the grouped view. Backward since v0.2: `mx.vjp` through that formulation; forward + backward measured 2.2× faster than v0.1 at `(4,512,1024)` |
-| **`l1_loss`** | **1.48×** | 0.99× | `mean(|p − t|)`, mx.compile-fused fwd; mx native autograd for bwd |
-| `smooth_l1_loss` β=1 | 1.01× | 0.98× | Huber loss with quadratic region — parity (mx.where chain is already optimal) |
-| **`smooth_l1_loss` β=0** | **1.23×** | — | data2vec's `loss_beta=0` default (= `0.5·MSE`). mx.compile fuses |
-| `cosine_loss` | 1.04× | 1.02× | `1 − mean(cos_sim(a, b))`. Parity — mx.compile boundary on the chain |
-| `l2_normalize` | 0.95-1.04× | — | unit L2 norm along last axis. Parity (noise) |
+| `rms_norm` | 1.0× | 1.0× | re-export of `mx.fast.rms_norm` since v0.2 (see [Against MLX's own fused ops](#against-mlxs-own-fused-ops)). `impl="metal"` selects the kernel: 1.6–2.9× over an unfused mx chain, but 0.81–0.95× of `mx.fast.rms_norm` forward and 0.35× forward + backward |
+| `layer_norm` | 1.0× | 1.0× | re-export of `mx.fast.layer_norm` since v0.2. `impl="metal"` selects the kernel: 2.3–6.9× over an unfused mx chain, 0.76–0.96× of `mx.fast.layer_norm` forward and 0.29× forward + backward |
+| **`swiglu`** | **1.8×** | **1.8×** | forward `mx.compile`-fused `silu(a) * b`; backward one kernel for both gradients since v0.7 (before: no gain in training) |
+| **`geglu`** | **5.0×** | **2.2×** | as `swiglu`, with the tanh form of GELU |
+| **`squared_relu`** | **1.4×** | **1.8×** | `mx.compile`-fused `max(x, 0)²` |
+| **`cross_entropy`** | 0.98×‡ | **1.7×** | one-pass online softmax (Welford-style) forward + streaming fused-grad backward; (2.13× against `mlx.nn.losses.cross_entropy`). Options since v0.2: `ignore_index`, `label_smoothing`, `reduction`, `(..., V)` logits |
+| **`kl_div_logits`** | **3.4×** | **3.2×** | two parallel online-softmax passes (pred & target) in one kernel + streaming fused-grad backward writing `(softmax(pred) − softmax(target))/N` directly |
+| **`mse`** | 1.3× | 1.0× | `mx.compile`-fused `mean((p − t)²)` with closed-form `2(p − t)/N` VJP — useful as named API for regression / diffusion training |
+| **`adaln`** | **2.2×** (1.8–2.2× over `mx.fast.layer_norm` + modulation, v0.2) | parity with the mx.fast composition | affineless LayerNorm + `(1 + scale[batch, c]) · norm + shift[batch, c]` — DiT / FCDM block's per-batch modulation. Win grows with model size: DiT-XL `(B=4, T=1024, C=1152)` measured 5.95× over the unfused chain in v0.1, not re-measured. Backward since v0.2: `mx.vjp` through `mx.fast.layer_norm`; forward + backward measured 2.7× faster than v0.1 at `(4,1024,1152)` |
+| **`adamw_step`** | **4.4×** (per-tensor) | — (no VJP; optimizer kernel) | fused AdamW: `(param, grad, m, v) → (new_param, new_m, new_v)` in one pass. Every training step uses this |
+| `ema_update` | 1.9× | — | `α · ema + (1 − α) · param`. `mx.compile`-fused; the gain is over the uncompiled expression |
+| `clip_grad_norm` | 1.0× | — | global L2 norm over a list of grad tensors + scale. One pass per grad tensor |
+| **`group_norm`** | **2.4×** (2.2–3.3× over `mx.fast.layer_norm` on the grouped view, v0.2) | parity with the mx.fast composition | TG-cooperative reduction over `C/num_groups` channels per (B, T) row. Used by HuBERT / WavLM / data2vec feature extractors. Kernel needs `C/num_groups` divisible by 32; other shapes use `mx.fast.layer_norm` on the grouped view. Backward since v0.2: `mx.vjp` through that formulation; forward + backward measured 2.2× faster than v0.1 at `(4,512,1024)` |
+| **`l1_loss`** | 1.3× | 1.0× | `mean(|p − t|)`, mx.compile-fused fwd; mx native autograd for bwd |
+| `smooth_l1_loss` β=1 | 0.97× | 1.0× | Huber loss with quadratic region — parity (mx.where chain is already optimal) |
+| **`smooth_l1_loss` β=0** | 1.2× | 1.3× | data2vec's `loss_beta=0` default (= `0.5·MSE`). mx.compile fuses |
+| `cosine_loss` | 1.0× | 1.0× | `1 − mean(cos_sim(a, b))`. Parity — mx.compile boundary on the chain |
+| `l2_normalize` | 1.0× | 1.0× | unit L2 norm along last axis. Parity (noise) |
 | `sinusoidal_pe(T, D)` | builder, no autograd | — | classical absolute positional encoding builder. Fills the `mx.fast.rope` gap for absolute PE |
 | `matmul`, `conv1d`, `conv2d`, `depthwise_conv2d` | 1.0× | 1.0× | thin re-exports — mx is already MPSGraph-tuned with `simdgroup_matrix` MMA |
 | `attention` | 1.0× | 1.0× | thin re-export — `mx.fast.scaled_dot_product_attention` is already FlashAttention-style (1.6–3.9× over manual SDPA) |
@@ -113,8 +113,11 @@ Benched on M3 Pro, FP32. Norm ops at `(4, 512, 1024)`; activations at
 the mx reference VJP.
 
 **What the baseline is.** Unless a cell says otherwise, the speedups above
-are against an *unfused chain of mx ops* (`scripts/bench_ops.py`, measured
-for v0.1). For the norms and cross-entropy MLX has something better than
+are against an *unfused chain of mx ops* (`scripts/bench_table.py`,
+re-measured for v0.7: variants interleaved, min of 15, mains power,
+desktop in use; repeated runs move a ratio by up to about 20 %). The
+v0.1 figures were higher for some rows (RMSNorm 2.6–3.8×, SwiGLU 2.33×,
+GeGLU 6.51×) and came from sequential timing. For the norms and cross-entropy MLX has something better than
 that chain, and the next section measures against it.
 
 ### Against MLX's own fused ops
@@ -207,7 +210,7 @@ subtracting a one-hot. Our backward kernel streams over `logits`,
 recomputes `(max, sum)` per row, and writes `(softmax − 1{j == label}) / N`
 directly into the gradient buffer. One read, one write — no
 intermediate softmax tensor at all. This is the kernel that gives us
-the 1.88× combined forward+backward win.
+the 1.7–1.9× combined forward+backward win.
 
 **5. `mx.compile` fusion for pure-elementwise ops.** MLX's own
 compiler will fuse a chain of elementwise ops into a single dispatched
@@ -221,8 +224,12 @@ attach an explicit VJP.
 a custom Metal kernel (RMSNorm, LayerNorm), the corresponding VJP is a
 hand-derived closed form (e.g. the canonical LayerNorm gradient
 `(1/C) · inv · (C·gn − Σgn − ñ·Σgn·ñ)`) wrapped in `mx.compile`. The
-backward is a single fused kernel chain, not a generic
-chain-rule unrolling through `mx.vjp`.
+backward is a short closed form, not a generic chain-rule unrolling
+through `mx.vjp`. **Caveat:** inside `mx.grad` MLX runs an `mx.compile`d
+function uncompiled, so this chain is fused only when the whole training
+step is wrapped in `mx.compile`. Where that matters the backward is a
+Metal kernel instead, which is one dispatch in either case: cross-entropy,
+KL, SwiGLU, GeGLU, the gated delta rule.
 
 **7. Strip wrappers when they don't pay rent.** For ops where the mx
 baseline is already at hardware peak — matmul (MPSGraph + simdgroup
@@ -250,13 +257,14 @@ is a fused kernel too, and as fast or faster: table above):
 
 | shape | data | `rms_norm` | `layer_norm` |
 |---|---:|---:|---:|
-| `(4, 512, 1024)` | 8 MB | 2.59× | 3.75× |
-| `(8, 512, 2048)` | 34 MB | 2.76× | 5.82× |
-| `(4, 2048, 2048)` | 67 MB | 3.08× | 6.33× |
-| `(8, 1024, 4096)` | 134 MB | **3.76×** | **6.81×** |
+| `(4, 512, 1024)` | 8 MB | 1.64× | 3.98× |
+| `(8, 512, 2048)` | 34 MB | 2.73× | 5.34× |
+| `(4, 2048, 2048)` | 67 MB | 2.70× | 6.48× |
+| `(8, 1024, 4096)` | 134 MB | **2.91×** | **6.85×** |
 
-At the largest shape our kernels reach **60–67% of the 150 GB/s
-theoretical bandwidth peak**; mx is at 18–27% peak.
+At the largest shape the kernels move 84–91 GB/s, 56–61 % of the 150 GB/s
+theoretical peak; `mx.fast.*` is 10–12 % faster still. (Re-measured for
+v0.7, interleaved.)
 
 ## Prior art & acknowledgements
 
@@ -487,9 +495,10 @@ intact; it is not a claim about voice quality.
 ## Qwen4 building blocks: top-k and hashed n-gram embedding
 
 Pieces of [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
-(December 2026) as ops, each with a Metal kernel. The model itself is not
-ported: its checkpoint is 123 GB, of which the n-gram table alone is
-160 M rows × 128 (41 GB in bf16), and does not fit an 18 GB machine.
+(December 2026) as ops, each with a Metal kernel, and the text model
+built from them ([below](#the-qwen4-text-model)). The released checkpoint
+is 123 GB, of which the n-gram table alone is 160 M rows × 128 (41 GB in
+bf16): it does not fit the 18 GB machine used here and was never run.
 
 ```python
 from metalgrad.ops import topk, topk_router, NGramHash, ngram_ids, ngram_embedding
@@ -656,6 +665,8 @@ layer with `seq_idx` (ids identical).
 | sorted top-8 of 256, 512 rows | 140 | 248 | 129 | 1.8× |
 | sorted top-8 of 256, 4096 rows | 259 | 643 | 259 | 2.5× |
 | whole router (weights + indices), 4096 rows | 376 | 795 | | 2.1× |
+| indexer scores, 4096 queries × 1024 groups | 1609 | 3756 | | 2.3× |
+| indexer scores, 8192 queries × 2048 groups | 5225 | 13146 | | 2.5× |
 | indexer indices, 4096 queries × 1024 groups, budget 2048 | 1480 | 7593 | 480 | 5.1× |
 | indexer mask, same | 1554 | 11796 (indices, then scatter) | 480 | 7.6× |
 | indexer indices, 8192 queries × 2048 groups | 3976 | 18829 | 1492 | 4.7× |
@@ -666,14 +677,86 @@ In the indexer the top-k itself was never the cost (1.0–1.5 ms): the
 MLX-op version spends its time in the dozen array operations around it
 (masking, sorting 512 groups per query, expanding to 2051 positions,
 mapping ranks to positions, scattering into the mask), which the kernel
-does per query in registers. Scoring (`indexer_scores`, one matmul:
-3.4 ms at 4096 queries, 12.8 ms at 8192) is now the larger part of a
-layer's indexer.
+does per query in registers. Scoring was next: the matmul itself is a
+third of it, the rest is writing the per-head products (268 MB at 8192
+queries) and reading them back to sum them. `indexer_scores` keeps them
+in registers (since v0.7; its result is a constant for the gradient,
+`impl="mx"` is the differentiable form).
 
-Not done: the model itself (above); a Metal kernel for the dispatch (it
-is two MLX matmuls) and for the scoring matmul; the static-cache form of
-the counts (a negative prefix on a 2-D mask) is handled by the same
-arithmetic but was only compared with the reference in its 1-D packed form.
+There is no kernel for the MoE dispatch: 80 % of its time (5.1 of 6.3 ms)
+is the two MLX matmuls.
+
+### Gated delta rule (linear attention)
+
+```python
+from metalgrad.ops import gated_delta
+out, state = gated_delta(q, k, v, decay, beta, state=None)   # (B, T, heads, dim) in and out
+```
+
+The recurrence of Gated DeltaNet, three layers in four of Qwen4 (also
+Qwen3-Next and Qwen3.5). A (K, V) state per head is updated token by
+token. The usual fast form solves a triangular system per 64-token chunk,
+which MLX does on the CPU only. The value columns of the state are
+independent, so here each is one GPU thread that walks through time with
+its K numbers in registers. The backward is the adjoint recurrence as a
+second kernel; it stores the state every 16 steps and recomputes between.
+
+`scripts/bench_gated_delta.py`, one Qwen4 layer (16 key heads, 32 value
+heads, 128 × 128 state), batch 1, ms, interleaved, min of 6, against the
+chunked form in MLX ops:
+
+| | kernel | chunked | |
+|---|---|---|---|
+| forward, 512 tokens | 4.9 | 15.7 | 3.2× |
+| forward + gradients, 512 tokens | 43.3 | 69.8 | 1.6× |
+| forward, 2048 tokens | 18.5 | 32.3 | 1.7× |
+| forward + gradients, 2048 tokens | 167.6 | 352.0 | 2.1× |
+| peak memory with gradients, 2048 tokens | 0.9 GB | 2.7 GB | |
+
+### The Qwen4 text model
+
+```python
+from metalgrad.finetune.models import Qwen4MoeConfig, Qwen4MoeCausalLM, load_qwen4_moe
+
+model = load_qwen4_moe("path/to/checkpoint")      # config.json + *.safetensors
+logits = model(input_ids)                         # padding_mask=, position_ids= optional
+cache = model.make_cache()                        # decoding in steps, unpadded batch
+logits = model(prompt, cache=cache); logits = model(next_token, cache=cache)
+```
+
+`finetune/models/qwen4_moe.py`: hyper-connections, Gated DeltaNet,
+attention over the indexer's selection, sparse MoE and the hashed n-gram
+layer. It takes `apply_lora` and `train_sft` like the other models
+(`target_modules` e.g. `q_proj`, `v_proj`, `in_proj_qkv`, `out_proj`).
+
+Checked against `transformers` 5.28.0.dev0 `Qwen4MoeForCausalLM` with a
+5-layer random-weight configuration (float32):
+
+| | largest difference | scale |
+|---|---|---|
+| logits, 2 × 90 tokens | 2.5e-6 | 2.3 |
+| logits, left-padded batch | 2.5e-6 | 2.4 |
+| logits, 3-axis (image-style) positions | 3.1e-6 | 2.5 |
+| logits, 41-token prompt then 19 single steps | 2.3e-6 | 2.3 |
+| gradients, all 139 parameters | 1.0e-3 relative | |
+
+The loss is identical (5.862207). Both checkpoint layouts load (merged
+experts, one tensor per expert). From the released checkpoint only the
+tensor headers were read: all of its text tensors map onto the model with
+the right shapes (55.5 B parameters, n-gram table included).
+
+Where two groups have exactly the same indexer score, the lower index
+wins. That is upstream's `deterministic` rule, used for the comparison;
+its default leaves ties to `torch.topk`, and with 4 small index heads a
+tie at score 0 did occur in the test.
+
+Not covered: the vision tower, the multi-token-prediction head, the
+router's auxiliary loss (off by default upstream), decoding with a padded
+batch, gradient checkpointing (`train_sft` ignores the option for this
+model). Generation regroups the indexer's keys at every step. The model
+has not been run with released weights. In bf16 the logits move by 0.011
+on average from the float32 ones (upstream's own bf16: 0.011), with
+outliers of 0.8 (upstream 0.5) where rounding flips an expert or group.
 
 ## Higher-level convenience APIs
 
