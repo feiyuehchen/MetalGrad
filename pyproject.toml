@@ -1,6 +1,6 @@
 [project]
 name = "metalgrad"
-version = "0.2.0"
+version = "0.3.0"
 description = "Differentiable Metal kernels for Apple Silicon — train with custom kernels via mx.custom_vjp"
 authors = [
     { name = "feiyuehchen", email = "feiyuehchen@gmail.com" }

@@ -330,7 +330,8 @@ nll  = cross_entropy_per_token(logits, labels, ignore_index=pad_id)   # (B, T) f
 
 QLoRA (int4 / int8 base, LoRA adapters) with three trainers built on the
 ops above, for Llama / Qwen2-style causal LMs (GQA + RoPE + SwiGLU +
-RMSNorm):
+RMSNorm), plus [looped transformers](#looped-transformers-finetunemodelslooped)
+and a [codec-token speech model](#speech-qwen3-tts-finetunemodelsqwen3_tts):
 
 ```bash
 uv sync --extra finetune          # tokenizers + datasets, for the scripts only
@@ -343,7 +344,8 @@ uv run python scripts/finetune_ppo.py --model <hf-id-or-path>      # pipeline ch
 |---|---|
 | `finetune.models.load_model` | reads a local directory or the Hugging Face hub cache (`HF_HUB_CACHE`, `HF_HOME/hub`, then `~/.cache/huggingface/hub`); never downloads |
 | `finetune.lora` | `apply_lora`, `save_lora`, `load_lora`, `merge_lora`; adapters take the base layer's compute dtype |
-| `finetune.sft.train_sft` | next-token loss with `cross_entropy(ignore_index=IGNORE_INDEX)`, gradient accumulation, cosine schedule |
+| `finetune.sft.train_sft` | next-token loss with `cross_entropy(ignore_index=IGNORE_INDEX)`, gradient accumulation, cosine schedule; `loss_fn=` / `batch_fn=` swap in another objective or batch layout; the final adapters are saved when no validation save happened |
+| `finetune.data.load_tokenizer` | loads from the local snapshot and never runs code from the model repository |
 | `finetune.dpo.train_dpo` | DPO on per-sequence log-probs from `cross_entropy_per_token`; reference log-probs precomputed once |
 | `finetune.ppo.train_ppo` | PPO-clip with a value head on the trunk's hidden states |
 | `CausalLM.gradient_checkpointing` | each block under `mx.checkpoint`: identical gradients; on a 12-layer toy model (hidden 256, B=2, T=512, LoRA r=8, M3 Pro) peak memory 981–1069 MB → 683–702 MB, step 76 → 96 ms |
@@ -353,8 +355,134 @@ every loss ignores it, so a sequence scores the same alone and in a padded
 batch, and token id 0 is an ordinary token.
 
 The trainers are covered by `tests/test_finetune.py` on a random-weight
-2-layer model (no download). They have not been run end to end on a
-downloaded checkpoint in this repo's test suite.
+2-layer model (no download). On a real checkpoint, `load_model` was
+sanity-checked with `meta-llama/Llama-3.2-1B-Instruct` (bf16): loss 1.285
+on a 22-token factual sentence and a correct greedy continuation. That
+check is what exposed the RoPE bug fixed in 0.3.0 (see
+[RoPE variants](#rope-variants)); with 0.2.0 no pretrained model loaded
+through `CausalLM` computed correct attention.
+
+## Looped transformers (`finetune.models.looped`)
+
+A looped (weight-shared, recurrent-depth) LM runs one block of layers
+several times: `embed → prelude → [loop block] × n_loops → coda → norm →
+head`. Two ways to get one, and two kinds of adapter:
+
+```bash
+# a natively looped checkpoint (Ouro, arXiv 2510.25741): 24 layers x 4 loops
+uv run python scripts/finetune_looped.py --model ByteDance/Ouro-1.4B \
+    --dataset tatsu-lab/alpaca --max-samples 200 --adapter per-loop
+
+# a standard LM turned into a looped one: layers 6..10 become one 2-layer
+# block run twice, each loop with an SVD-initialised adapter
+uv run python scripts/finetune_looped.py --model meta-llama/Llama-3.2-1B-Instruct \
+    --loopify 6:10:2 --rank 64 --text-file samples.txt
+```
+
+| piece | what it does |
+|---|---|
+| `LoopedCausalLM` | prelude / shared loop block / coda; `model(ids, n_loops=k)` runs fewer loops with the same weights; `loop_states` returns the state after every loop |
+| `lora.LoopLoRALinear`, `apply_loop_lora` | one LoRA adapter per loop on the same frozen weight: `y = W x + B_i A_i x` on loop `i`. `apply_lora` on the same block gives one adapter shared by all loops instead |
+| `loopify(model, start, end, n_loops, rank)` | ties layers `[start, end)` of a standard `CausalLM` into a block of `(end − start) / n_loops` layers. The shared weight is the mean of the tied layers; each loop's adapter starts as the rank-`rank` SVD of what its original layer lost (Relaxed Recursive Transformers, arXiv 2410.20672), or at zero with `init="zero"`. Norm weights stay per loop. At full rank the conversion is exact |
+| `load_ouro` | Ouro checkpoints: sandwich norms (`ModelConfig.sandwich_norm`), the output norm after every loop, the early-exit gate. `model(ids, exit="expected")` averages every loop's logits with the exit distribution, as Ouro's own training loss does |
+
+Measured on an M3 Pro (18 GB, macOS 15.8.5, mlx 0.31.2, mains power),
+bf16 weights, batch 2, sequences of at most 48 tokens, 28 steps on 28
+short synthetic lines with 4 held out. These are checks that the
+training path works on real weights, not quality results:
+
+| run | trainable | held-out loss | step | peak Metal memory |
+|---|---|---|---|---|
+| Ouro-1.4B, per-loop LoRA r=8 (q, v, gate, up) | 18.1 M of 1453 M | 4.51 → 0.41 | 862 ms | 3.3 GB |
+| Llama-3.2-1B, `--loopify 6:10:2`, r=64 on all 7 linears | 11.3 M of 1126 M | 4.90 → 0.92 | 192 ms | 2.5 GB |
+
+- **Parity.** The Ouro port matches the upstream implementation
+  (`transformers` 4.55.0, bf16, CPU) on a 20-token sentence: loss 1.1211
+  against 1.1186, largest logit difference 0.27 on a scale of 25.8, same
+  argmax at 19 of 20 positions. Both sides run in bf16 through 96 block
+  applications; a float32 comparison was not run (5.7 GB per side). Loss
+  by number of loops on that sentence: 2.47, 1.65, 1.18, 1.12.
+- **Tying is not free.** `loopify` at full rank reproduces the original
+  model; at low rank it does not. Tying 8 of Llama-3.2-1B's 16 layers
+  into a 2-layer block (`4:12:4`) moves the loss on the sentence above
+  from 1.29 to 5.6–6.9 for ranks 16–256 and for the mean-only init, so
+  the looped model has to be trained (or distilled) back. Each large
+  matrix costs one SVD: that conversion took 112 s.
+- **Gradient checkpointing and loops.** `mx.checkpoint` re-runs a block
+  during the backward pass, when the loop counter has already reached
+  the last loop. The block wrapper pins the loop index it was called
+  with; without that, every loop's gradient lands on the last loop's
+  adapter (`tests/test_looped.py::test_gradient_checkpointing_same_gradients`).
+- `merge_lora` refuses per-loop adapters: one shared weight cannot hold
+  a different delta per loop.
+
+## Speech: Qwen3-TTS (`finetune.models.qwen3_tts`)
+
+LoRA fine-tuning of the talker of
+[Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) (January 2026), a
+codec-token TTS language model: a 28-layer decoder reads text and predicts
+the first codebook of each 12.5 Hz audio frame, and a 5-layer code
+predictor fills in the other 15 codebooks from the decoder's hidden
+state. Both use the generic block with QK-norm (`ModelConfig.qk_norm`).
+
+```bash
+# 1. audio -> codec tokens + speaker x-vector. This step needs the upstream
+#    PyTorch package, in its own environment (it is not a dependency here)
+uv venv /tmp/qwen-tts-env && uv pip install --python /tmp/qwen-tts-env/bin/python qwen-tts
+/tmp/qwen-tts-env/bin/python scripts/prepare_qwen3_tts_data.py \
+    --model <snapshot dir of Qwen/Qwen3-TTS-12Hz-0.6B-Base> --input raw.jsonl --output train.jsonl
+
+# 2. LoRA on MLX, then merge and write an upstream-format checkpoint
+uv run python scripts/finetune_tts.py --model Qwen/Qwen3-TTS-12Hz-0.6B-Base \
+    --data train.jsonl --speaker-name my_voice --export outputs/my_voice
+
+# 3. synthesis, again with the upstream package:
+#    Qwen3TTSModel.from_pretrained("outputs/my_voice").generate_custom_voice(text=..., speaker="my_voice")
+```
+
+In scope: both transformers, embeddings and heads, the training layout,
+the loss, strict checkpoint loading, and export. Not ported: the speech
+tokenizer (audio ↔ codes) and the speaker encoder, hence steps 1 and 3.
+
+Checked against the upstream package (`qwen-tts` 0.1.1, float32, CPU) on
+4 utterances of real codec tokens, with the 0.6B Base checkpoint:
+
+| quantity | MLX | upstream |
+|---|---|---|
+| first-codebook loss | 0.76021 | 0.76021 |
+| code-predictor loss | 5.34985 | 5.34985 |
+| largest talker logit difference (scale 43.8) | 7.5e-4 | |
+| largest code-predictor logit difference (scale 31.6) | 2.0e-4 | |
+| training rows before the first frame vs the prompt `generate()` builds (English and auto) | 2.1e-6 | |
+
+The layout puts row *p* in charge of the codec token of row *p + 1*, and
+feeds the code predictor the hidden state that predicted the frame's
+first code. On the pretrained checkpoint that alignment gives the losses
+above; the alternatives are at or above chance (ln 2048 = 7.62):
+
+| alignment | first-codebook loss | code-predictor loss |
+|---|---|---|
+| as used here (the inference contract) | 0.76 | 5.35 |
+| labels shifted one more step (what `talker(labels=...)` does to already-shifted labels) | 9.83 | |
+| code predictor fed the frame's own row | | 7.63 |
+
+The upstream fine-tuning script (`finetuning/sft_12hz.py`, read on
+2026-12-22) passes pre-shifted labels to `talker(labels=...)`, takes the
+code predictor's input from the frame's own row, and adds the text
+embedding without `text_projection`; the last cannot run at 0.6B, where
+the two widths differ (2048 and 1024). That script was read, not run
+here, so the table shows what those choices cost on this checkpoint and
+nothing about results people have obtained with it.
+
+End to end (M3 Pro as above, bf16): 10 utterances of the macOS `say`
+voice (29 s), 8 for training, LoRA r=16 on both transformers (7.0 M of
+913 M parameters), 32 steps at 380 ms and 2.7 GB peak. Training loss
+went from 2.3 to 0.31; the 2 held-out utterances did not improve (first
+codebook 0.62 → 0.71), which is what 23 s of training audio should be
+expected to do. The merged, exported checkpoint loaded in the upstream
+package as a custom voice and synthesised an unseen sentence (3.1 s)
+that Whisper base transcribed word for word. This shows the pipeline is
+intact; it is not a claim about voice quality.
 
 ## Higher-level convenience APIs
 
@@ -383,9 +511,20 @@ seen in modern LLMs.
 | YaRN (Peng 2023) | `rope_yarn` | smooth piecewise interpolation between PI and standard, ramp based on rotation count |
 | Llama 3.1 (Meta 2024) | `rope_llama3` | piecewise scaling with `(low_freq_factor, high_freq_factor, original_max_pos)` |
 
-You can also call the frequency builders directly
-(`rope_freqs_yarn(...)` etc.) and pass the result to `mx.fast.rope` with
-`freqs=...` for full control.
+The builders return angular frequencies θ_i (angle = position · θ_i).
+`mx.fast.rope(freqs=...)` takes the reciprocal, 1/θ_i, so pass
+`freqs=1.0 / rope_freqs_yarn(...)` when calling it directly; the wrappers
+do this for you.
+
+> **Fixed in 0.3.0.** Up to 0.2.0 the wrappers passed θ_i itself, which
+> rotates by position / θ_i. Outputs were finite and the only RoPE test
+> checked finiteness, so it went unnoticed until a real checkpoint was
+> loaded: Ouro-1.4B scored 6.90 on a sentence where the fixed code scores
+> 1.12. `tests/test_rope.py` now compares every variant with the rotation
+> written out in NumPy. The frequency table is float32 whatever the
+> activation dtype. `rope_yarn` follows the paper's ramp (linear in the
+> rotation count), which is not the ramp `transformers` uses (linear in
+> the dimension index), and it does not apply YaRN's attention temperature.
 
 ## Testing
 
@@ -403,7 +542,7 @@ gradcheck(lambda x, w: mx.sum(my_op(x, w) ** 2), [x, w], rtol=5e-2)
 vjp_check(my_op, my_op_mx, [x, w], rtol=1e-5)
 ```
 
-`uv run pytest` runs 82 tests in about 2 s:
+`uv run pytest` runs 126 tests in about 3 s:
 
 | file | covers |
 |---|---|
@@ -411,6 +550,9 @@ vjp_check(my_op, my_op_mx, [x, w], rtol=1e-5)
 | `tests/test_cross_entropy_options.py` | `ignore_index`, label smoothing, reductions, N-D inputs, out-of-range labels, FP16 / BF16 |
 | `tests/test_differentiable_reference.py` | `differentiable(reference=...)`, `vjp_check` (including that it rejects a VJP that is 0.1 % off), every norm path and shape class, half precision |
 | `tests/test_finetune.py` | LoRA / QLoRA, padding, SFT, DPO, PPO, gradient checkpointing, weight loader, on a random 2-layer model |
+| `tests/test_rope.py` | every RoPE variant against a NumPy rotation, offsets, half precision |
+| `tests/test_looped.py` | `loopify` (exact at full rank, against an unrolled reference), per-loop adapters, checkpointing, Ouro-style exit gate and loader, quantized base, training |
+| `tests/test_tts.py` | Qwen3-TTS layout and label alignment, causality of both transformers, checkpoint round trip, LoRA training, merge and export |
 
 ## Scope
 

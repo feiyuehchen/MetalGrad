@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
+Looped transformers and a 2026 speech model for the fine-tuning stack,
+and a RoPE fix found by loading real checkpoints. Checks on real weights:
+Apple M3 Pro, 18 GB, macOS 15.8.5, mlx 0.31.2, mains power.
+
+### Fixed
+- **RoPE wrappers rotated by the wrong angles.** `mx.fast.rope(freqs=)`
+  takes reciprocal frequencies; `rope_standard`, `rope_linear_pi`,
+  `rope_ntk_aware`, `rope_yarn` and `rope_llama3` passed the frequencies
+  themselves, so the angle was position / θ instead of position · θ. Every
+  pretrained model loaded through `finetune.models.CausalLM` was affected
+  (Ouro-1.4B: loss 6.90 before, 1.12 after, on the same sentence). The
+  frequency table is now always float32
+- `train_sft` saved adapters only on a validation improvement, so a run
+  without validation data ended with nothing on disk; the final adapters
+  are now saved in that case
+- `load_tokenizer` no longer passes `trust_remote_code=True`; a repository
+  with its own config class falls back to its `tokenizer.json`
+
+### Added
+- `finetune.models.LoopedCausalLM`: prelude, weight-shared loop block,
+  coda; `n_loops=` override, per-loop states, Ouro-style early-exit gate
+  and `exit="expected"` logits
+- `finetune.lora.LoopLoRALinear`, `apply_loop_lora`: one adapter per loop
+  on a shared frozen weight (plain or quantized)
+- `finetune.models.loopify`: tie a run of layers of a standard LM into a
+  looped block, adapters initialised from the truncated SVD of each tied
+  layer's residual; exact at full rank
+- `finetune.models.load_ouro` (`ByteDance/Ouro-1.4B`): matches the
+  upstream implementation in bf16 (loss 1.1211 against 1.1186)
+- `finetune.models.qwen3_tts`: the Qwen3-TTS 12 Hz talker and code
+  predictor, `load_qwen3_tts`, `collate` / `tts_batches`, `tts_loss`,
+  `export_checkpoint`; losses equal the upstream package's to 6 digits in
+  float32
+- `ModelConfig.qk_norm`, `ModelConfig.sandwich_norm`;
+  `CausalLM.hidden_from_embeds`
+- `train_sft(loss_fn=, batch_fn=)`; `data.load_text_dataset`
+- `scripts/finetune_looped.py`, `scripts/finetune_tts.py`,
+  `scripts/prepare_qwen3_tts_data.py`
+- `tests/test_rope.py`, `tests/test_looped.py`, `tests/test_tts.py`
+  (82 → 126 tests)
+
+### Changed
+- New-model loaders (`load_ouro`, `load_qwen3_tts`) require every
+  checkpoint tensor to map to a parameter and the reverse. `load_model`
+  still loads non-strictly
+
 ## [0.2.0] - 2026-12-22
 
 A review of v0.1 against MLX's own fused ops, and the features that

@@ -43,6 +43,22 @@
    kept inside the package so the ops are exercised by a real training
    loop; it is not a general training framework.
 
+## v0.3 — shipped
+
+1. **RoPE fix.** The wrappers passed angular frequencies where
+   `mx.fast.rope` expects their reciprocal; every variant is now tested
+   against a NumPy rotation.
+2. **Looped transformers** — `LoopedCausalLM`, per-loop LoRA
+   (`LoopLoRALinear`), `loopify` (standard LM → looped, SVD-initialised
+   adapters) and `load_ouro`; `scripts/finetune_looped.py`.
+3. **Qwen3-TTS talker** — the codec-token TTS LM and its code predictor,
+   strict loading, the inference-consistent training layout, LoRA, and
+   export to the upstream checkpoint format; `scripts/finetune_tts.py`.
+   The speech tokenizer and speaker encoder stay in the upstream PyTorch
+   package (`scripts/prepare_qwen3_tts_data.py` calls it).
+4. Both were checked against the upstream implementations on downloaded
+   checkpoints; the test suite itself still needs no download.
+
 ## Later (not committed)
 
 - PyTorch + MPS backend via `torch.autograd.Function`, sharing the
@@ -50,6 +66,10 @@
 - A fused Metal backward for the norm kernels (the only way
   `impl="metal"` could beat `mx.fast.*` in training).
 - More ops driven by downstream model needs.
+- MLX ports of the Qwen3-TTS speech tokenizer and speaker encoder, and
+  generation, so the speech path needs no PyTorch step.
+- Distillation from the original model for `loopify` (today it only
+  trains on the task loss).
 
 ## Hard OUT-OF-SCOPE (permanent)
 
@@ -84,16 +104,23 @@ MetalGrad/
 │   ├── differentiable.py        # @differentiable, reference-derived VJP
 │   ├── ops/                     # one module per op family
 │   ├── testing/gradcheck.py     # gradcheck, vjp_check
-│   └── finetune/                # lora, data, sft, dpo, ppo, memory, models/
+│   └── finetune/                # lora, data, sft, dpo, ppo, memory,
+│                                # models/{transformer,looped,qwen3_tts,loader,config}
 ├── scripts/
 │   ├── bench_ops.py             # vs an unfused mx chain
 │   ├── bench_scaling.py
 │   ├── bench_vs_mlx_fast.py     # vs the best MLX formulation
 │   ├── train_tiny_demo.py
-│   └── finetune_{sft,dpo,ppo}.py
+│   ├── finetune_{sft,dpo,ppo}.py
+│   ├── finetune_looped.py       # Ouro, or --loopify on a standard LM
+│   ├── finetune_tts.py          # Qwen3-TTS talker LoRA + export
+│   └── prepare_qwen3_tts_data.py  # runs under the upstream qwen-tts package
 └── tests/
     ├── test_gradcheck.py
     ├── test_cross_entropy_options.py
     ├── test_differentiable_reference.py
-    └── test_finetune.py
+    ├── test_finetune.py
+    ├── test_rope.py
+    ├── test_looped.py
+    └── test_tts.py
 ```
