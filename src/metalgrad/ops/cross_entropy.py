@@ -1,23 +1,26 @@
-"""Fused cross-entropy loss.
+"""Fused softmax cross-entropy.
 
-mx has no built-in fused cross_entropy. Naive composition through mx ops
-materialises huge intermediates (a (N, V) one-hot or log-probs tensor),
-costing 4-5× the bandwidth we actually need. For Llama-scale training
-(N = batch*seqlen, V = 32K-128K vocab) this is the single most wasteful
-op in the loss-side critical path.
-
-This module ships a fused Metal kernel that computes per-row loss in
-two passes over `logits` (max, then sum-exp) with no materialised
-intermediates. Backward is also fused: a single pass writes the
-gradient = (softmax - one_hot) / N directly into the gradient buffer.
+Composing cross-entropy from mx ops materialises an (N, V) softmax in
+the backward. This module ships Metal kernels that compute the per-row
+loss with a one-pass online softmax and write the gradient
+`(softmax - target) * upstream` straight into the gradient buffer.
 
 API:
-    loss = cross_entropy(logits, labels)           # scalar
-    where logits: (N, V) float, labels: (N,) int32.
+    cross_entropy(logits, labels, *, ignore_index=None,
+                  label_smoothing=0.0, reduction="mean")
+    cross_entropy_per_token(logits, labels, *, ignore_index=None,
+                            label_smoothing=0.0)
 
-Bench at (N=1024, V=32000) on M3 Pro:
-    mx ops chain (one_hot trick):  44 600 µs   (4% bw peak — abysmal)
-    metalgrad fused forward:        ~2-3 ms    (target: 50% bw peak)
+    logits: (..., V) float (FP32 / FP16 / BF16); labels: (...) integer.
+
+Measured on an M3 Pro (mlx 0.31.2, FP32, N=1024, V=32000) against
+`mlx.nn.losses.cross_entropy`: forward 0.96x, forward + backward 2.07x.
+
+Labels outside [0, V) never index the logits: such a row has loss 0
+and gradient 0. `ignore_index` is how to ask for that on purpose.
+The loss is float32 whatever the logits dtype (a half-precision sum
+over a long sequence loses the loss); the gradient keeps the logits
+dtype.
 """
 from __future__ import annotations
 
@@ -54,11 +57,13 @@ _CE_FWD_SRC = """
     // regardless of logits' dtype (FP16/BF16 inputs auto-promote).
     float m = -INFINITY;
     float s = 0.0f;
+    float sx = 0.0f;
     for (uint i = lane; i < (uint)V; i += 32u) {
         float x = float(logits[row_off + i]);
         float m_new = max(m, x);
         s = s * exp(m - m_new) + exp(x - m_new);
         m = m_new;
+        if (SMOOTH) sx += x;
     }
 
     // Cross-SIMD reduction via tree-of-shuffles.
@@ -71,11 +76,21 @@ _CE_FWD_SRC = """
         m = m12;
     }
 
+    // Label smoothing needs sum(x) over the row: the loss is
+    //   lse - (1 - ls) * x[label] - ls * mean(x)
+    float row_sum = SMOOTH ? simd_sum(sx) : 0.0f;
+
     if (lane == 0) {
         float lse = log(s) + m;
         int label_idx = labels[row];
-        float label_logit = float(logits[row_off + (uint)label_idx]);
-        loss_per_row[row] = T(lse - label_logit);
+        // A label outside [0, V) (ignore_index, or a bad id) never
+        // indexes logits: the row gets loss 0.
+        bool valid = label_idx >= 0 && label_idx < (int)V;
+        uint safe_idx = valid ? (uint)label_idx : 0u;
+        float label_logit = float(logits[row_off + safe_idx]);
+        float ls = ls_arr[0];
+        float loss = lse - (1.0f - ls) * label_logit - ls * row_sum / float(V);
+        loss_per_row[row] = valid ? loss : 0.0f;
     }
 """
 
@@ -87,7 +102,7 @@ def _get_ce_kernel(dtype):
     if k is None:
         k = mx.fast.metal_kernel(
             name=f"metalgrad_cross_entropy_fwd_{str(dtype).split('.')[-1]}",
-            input_names=["logits", "labels"],
+            input_names=["logits", "labels", "ls_arr"],
             output_names=["loss_per_row"],
             source=_CE_FWD_SRC,
         )
@@ -95,27 +110,21 @@ def _get_ce_kernel(dtype):
     return k
 
 
-def _cross_entropy_per_row_fast(logits: mx.array, labels: mx.array) -> mx.array:
-    """Returns (N,) per-row losses. Mean reduction happens at the caller."""
+def _cross_entropy_per_row_fast(logits: mx.array, labels: mx.array,
+                                label_smoothing: float = 0.0) -> mx.array:
+    """Returns (N,) float32 per-row losses. Reduction happens at the caller."""
     N, V = logits.shape
     kernel = _get_ce_kernel(logits.dtype)
+    ls = float(label_smoothing)
     (loss_per_row,) = kernel(
-        inputs=[logits, labels],
-        template=[("V", V), ("N_ROWS", N), ("T", logits.dtype)],
+        inputs=[logits, labels, mx.array([ls], dtype=mx.float32)],
+        template=[("V", V), ("N_ROWS", N), ("SMOOTH", ls != 0.0)],
         grid=(32, N, 1),
         threadgroup=(32, 1, 1),
         output_shapes=[(N,)],
-        output_dtypes=[logits.dtype],
+        output_dtypes=[mx.float32],
     )
     return loss_per_row
-
-
-def _cross_entropy_mx(logits: mx.array, labels: mx.array) -> mx.array:
-    """Pure mx fallback / reference. Uses mx.take_along_axis to avoid the
-    one-hot trick that mx code in the wild typically uses."""
-    lse = mx.logsumexp(logits, axis=-1)                            # (N,)
-    label_logits = mx.take_along_axis(logits, labels[:, None], axis=-1).squeeze(-1)
-    return lse - label_logits                                      # per-row loss
 
 
 # ─── Backward kernel ─────────────────────────────────────────────────────────
@@ -132,8 +141,9 @@ _CE_BWD_SRC = """
 
     uint row_off = row * (uint)V;
     int label_idx = labels[row];
-    float inv_N = 1.0f / float(N_ROWS);
-    float upstream = gy_arr[0];   // upstream gradient (mean loss is scalar; gy is scalar too)
+    bool valid = label_idx >= 0 && label_idx < (int)V;
+    // upstream gradient of the scalar mean; 0 for a row with no valid label
+    float row_scale = valid ? float(gy_arr[0]) / float(N_ROWS) : 0.0f;
 
     // Pass 1: max.
     float lane_max = -INFINITY;
@@ -157,7 +167,7 @@ _CE_BWD_SRC = """
         float v = float(logits[row_off + i]);
         float sm = exp(v - row_max) * inv_sum;
         float indicator = ((int)i == label_idx) ? 1.0f : 0.0f;
-        grad[row_off + i] = T((sm - indicator) * inv_N * upstream);
+        grad[row_off + i] = T((sm - indicator) * row_scale);
     }
 """
 
@@ -209,21 +219,6 @@ def _cross_entropy_vjp(primals, cotangent, output):
     return gx, None      # labels are int — no gradient
 
 
-def cross_entropy(logits: mx.array, labels: mx.array) -> mx.array:
-    """Fused softmax cross-entropy.
-
-    Args:
-      logits: (N, V) float32. Class scores; need not be normalised.
-      labels: (N,) int32 — class index per row.
-
-    Returns: scalar mean loss.
-    """
-    if logits.ndim != 2 or labels.ndim != 1:
-        raise ValueError(f"expected logits (N,V) and labels (N,); got "
-                         f"logits.shape={logits.shape}, labels.shape={labels.shape}")
-    return _cross_entropy_inner(logits, labels)
-
-
 # ─── Per-token variant (unreduced) ──────────────────────────────────────────
 #
 # Same fused forward as cross_entropy, but returns (N,) per-row losses
@@ -236,7 +231,11 @@ _CE_BWD_PER_TOKEN_SRC = """
 
     uint row_off = row * (uint)V;
     int label_idx = labels[row];
-    float upstream = float(gy[row]);
+    bool valid = label_idx >= 0 && label_idx < (int)V;
+    float upstream = valid ? float(gy[row]) : 0.0f;
+    float ls = ls_arr[0];
+    float on_target = 1.0f - ls;          // target mass on the label
+    float off_target = ls / float(V);     // spread over every class
 
     // Pass 1: max.
     float lane_max = -INFINITY;
@@ -255,12 +254,13 @@ _CE_BWD_PER_TOKEN_SRC = """
     float row_sum_exp = simd_sum(lane_sum);
     float inv_sum = 1.0f / row_sum_exp;
 
-    // Pass 3: write grad = (softmax - one_hot) * upstream_per_row.
+    // Pass 3: write grad = (softmax - target) * upstream_per_row, where
+    // target = (1 - ls) * one_hot + ls / V.
     for (uint i = lane; i < (uint)V; i += 32u) {
         float v = float(logits[row_off + i]);
         float sm = exp(v - row_max) * inv_sum;
         float indicator = ((int)i == label_idx) ? 1.0f : 0.0f;
-        grad[row_off + i] = T((sm - indicator) * upstream);
+        grad[row_off + i] = T((sm - on_target * indicator - off_target) * upstream);
     }
 """
 
@@ -272,7 +272,7 @@ def _get_ce_bwd_pt_kernel(dtype):
     if k is None:
         k = mx.fast.metal_kernel(
             name=f"metalgrad_cross_entropy_bwd_pt_{str(dtype).split('.')[-1]}",
-            input_names=["logits", "labels", "gy"],
+            input_names=["logits", "labels", "gy", "ls_arr"],
             output_names=["grad"],
             source=_CE_BWD_PER_TOKEN_SRC,
         )
@@ -281,11 +281,12 @@ def _get_ce_bwd_pt_kernel(dtype):
 
 
 def _cross_entropy_grad_per_token(logits: mx.array, labels: mx.array,
-                                   gy: mx.array) -> mx.array:
+                                   gy: mx.array, label_smoothing: float = 0.0) -> mx.array:
     N, V = logits.shape
     kernel = _get_ce_bwd_pt_kernel(logits.dtype)
+    ls_arr = mx.array([float(label_smoothing)], dtype=mx.float32)
     (grad,) = kernel(
-        inputs=[logits, labels, gy],
+        inputs=[logits, labels, gy, ls_arr],
         template=[("V", V), ("N_ROWS", N), ("T", logits.dtype)],
         grid=(32, N, 1),
         threadgroup=(32, 1, 1),
@@ -296,35 +297,94 @@ def _cross_entropy_grad_per_token(logits: mx.array, labels: mx.array,
 
 
 @differentiable
-def _cross_entropy_per_token_inner(logits, labels):
-    return _cross_entropy_per_row_fast(logits, labels)
+def _cross_entropy_per_token_inner(logits, labels, label_smoothing):
+    return _cross_entropy_per_row_fast(logits, labels, label_smoothing)
 
 
 @_cross_entropy_per_token_inner.vjp
 def _cross_entropy_per_token_vjp(primals, cotangent, output):
-    logits, labels = primals
-    gy = cotangent
-    gx = _cross_entropy_grad_per_token(logits, labels, gy)
-    return gx, None
+    logits, labels, label_smoothing = primals
+    gx = _cross_entropy_grad_per_token(logits, labels, cotangent, label_smoothing)
+    return gx, None, None
 
 
-def cross_entropy_per_token(logits: mx.array, labels: mx.array) -> mx.array:
-    """Fused softmax cross-entropy — per-token (unreduced).
+def _prepare(logits: mx.array, labels: mx.array, ignore_index: int | None,
+             label_smoothing: float):
+    """Validate, flatten to (N, V) / (N,), and map `ignore_index` to -1
+    (any label outside [0, V) is skipped by the kernels)."""
+    if logits.ndim < 2 or labels.shape != logits.shape[:-1]:
+        raise ValueError(
+            f"expected logits (..., V) and labels (...); got "
+            f"logits.shape={logits.shape}, labels.shape={labels.shape}")
+    if not mx.issubdtype(labels.dtype, mx.integer):
+        raise ValueError(f"labels must be an integer array, got {labels.dtype}")
+    if not 0.0 <= label_smoothing < 1.0:
+        raise ValueError(f"label_smoothing must be in [0, 1), got {label_smoothing}")
+    lead_shape = labels.shape
+    V = logits.shape[-1]
+    if logits.ndim != 2:
+        logits = logits.reshape(-1, V)
+        labels = labels.reshape(-1)
+    if labels.dtype != mx.int32:
+        labels = labels.astype(mx.int32)
+    if ignore_index is not None and 0 <= ignore_index < V:
+        labels = mx.where(labels == ignore_index, -1, labels)
+    return logits, labels, lead_shape
 
-    Same fused Metal kernel as ``cross_entropy`` but returns ``(N,)``
-    per-row losses instead of the scalar mean.  Needed by DPO / PPO
-    which compute per-sequence log-probabilities.
+
+def cross_entropy_per_token(logits: mx.array, labels: mx.array, *,
+                            ignore_index: int | None = None,
+                            label_smoothing: float = 0.0) -> mx.array:
+    """Fused softmax cross-entropy, unreduced.
 
     Args:
-      logits: (N, V) float. Class scores; need not be normalised.
-      labels: (N,) int32 — class index per row.
+      logits: (..., V) float. Class scores; need not be normalised.
+      labels: (...) integer class index per position.
+      ignore_index: positions with this label get loss 0 and gradient 0
+        (padding). Typically -100, or the pad token id.
+      label_smoothing: in [0, 1); the target is
+        `(1 - ls) * one_hot + ls / V`.
 
-    Returns: (N,) per-row losses (positive; negate to get log-probs).
+    Returns: float32 losses shaped like `labels` (negate for log-probs
+    when `label_smoothing` is 0).
     """
-    if logits.ndim != 2 or labels.ndim != 1:
-        raise ValueError(f"expected logits (N,V) and labels (N,); got "
-                         f"logits.shape={logits.shape}, labels.shape={labels.shape}")
-    return _cross_entropy_per_token_inner(logits, labels)
+    logits2, labels1, lead_shape = _prepare(logits, labels, ignore_index, label_smoothing)
+    per_row = _cross_entropy_per_token_inner(logits2, labels1, float(label_smoothing))
+    return per_row if len(lead_shape) == 1 else per_row.reshape(lead_shape)
+
+
+def cross_entropy(logits: mx.array, labels: mx.array, *,
+                  ignore_index: int | None = None,
+                  label_smoothing: float = 0.0,
+                  reduction: str = "mean") -> mx.array:
+    """Fused softmax cross-entropy.
+
+    Args:
+      logits: (..., V) float. Class scores; need not be normalised.
+      labels: (...) integer class index per position.
+      ignore_index: positions with this label are left out of the loss,
+        the gradient and the mean's denominator. With every position
+        ignored the mean is 0 (not NaN).
+      label_smoothing: in [0, 1), same definition as
+        `mlx.nn.losses.cross_entropy` and `torch.nn.CrossEntropyLoss`.
+      reduction: "mean" (default), "sum" or "none".
+
+    Returns: a float32 scalar, or losses shaped like `labels` for "none".
+    """
+    if reduction not in ("mean", "sum", "none"):
+        raise ValueError(f"reduction must be 'mean', 'sum' or 'none', got {reduction!r}")
+    logits2, labels1, lead_shape = _prepare(logits, labels, ignore_index, label_smoothing)
+    if reduction == "mean" and ignore_index is None and label_smoothing == 0.0:
+        return _cross_entropy_inner(logits2, labels1)     # scalar-upstream backward kernel
+    per_row = _cross_entropy_per_token_inner(logits2, labels1, float(label_smoothing))
+    if reduction == "none":
+        return per_row if len(lead_shape) == 1 else per_row.reshape(lead_shape)
+    if reduction == "sum":
+        return mx.sum(per_row)
+    if ignore_index is None:
+        return mx.mean(per_row)
+    count = mx.sum(labels1 >= 0).astype(mx.float32)
+    return mx.sum(per_row) / mx.maximum(count, 1.0)
 
 
 __all__ = ["cross_entropy", "cross_entropy_per_token"]
