@@ -239,4 +239,4 @@ def topk_router(logits: mx.array, k: int, *, norm: bool = False,
     return w.astype(logits.dtype), idx
 
 
-__all__ = ["topk", "topk_router", "topk_indices_mx"]
+__all__ = ["topk", "topk_indices_mx", "topk_router"]

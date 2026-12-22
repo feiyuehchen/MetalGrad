@@ -16,11 +16,11 @@ loss actually drops. If it doesn't, our VJPs are broken.
 from __future__ import annotations
 
 import time
-import numpy as np
+
 import mlx.core as mx
+import numpy as np
 
-from metalgrad.ops import depthwise_conv2d, conv2d, layer_norm, matmul
-
+from metalgrad.ops import conv2d, depthwise_conv2d, layer_norm, matmul
 
 # ─── model ───────────────────────────────────────────────────────────────────
 

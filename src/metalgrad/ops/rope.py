@@ -37,7 +37,6 @@ import math
 
 import mlx.core as mx
 
-
 # ─── Frequency tables ────────────────────────────────────────────────────────
 
 def rope_freqs_standard(dims: int, base: float = 10000.0,
@@ -134,12 +133,10 @@ def rope_freqs_llama3(dims: int,
     theta = base ** (-mx.arange(0, half, dtype=dtype) / half)    # standard freqs
     wavelength = 2.0 * math.pi / theta
 
-    low_thresh = float(original_max_pos) / float(low_freq_factor)
-    high_thresh = float(original_max_pos) / float(high_freq_factor)
-
     # Smooth-ramp factor: 1.0 at high freq (use θ as-is),
     #                    0.0 at low freq (use θ/factor),
-    #                    linear in between.
+    #                    linear in between. Clipping it to [0, 1] is the
+    #                    comparison with the two thresholds above.
     smooth = (float(original_max_pos) / wavelength - low_freq_factor) / (
         high_freq_factor - low_freq_factor
     )
@@ -219,8 +216,14 @@ def rope_llama3(x: mx.array, dims: int, *,
 
 
 __all__ = [
-    "rope_freqs_standard", "rope_freqs_linear_pi", "rope_freqs_ntk_aware",
-    "rope_freqs_yarn", "rope_freqs_llama3",
-    "rope_standard", "rope_linear_pi", "rope_ntk_aware",
-    "rope_yarn", "rope_llama3",
+    "rope_freqs_linear_pi",
+    "rope_freqs_llama3",
+    "rope_freqs_ntk_aware",
+    "rope_freqs_standard",
+    "rope_freqs_yarn",
+    "rope_linear_pi",
+    "rope_llama3",
+    "rope_ntk_aware",
+    "rope_standard",
+    "rope_yarn",
 ]

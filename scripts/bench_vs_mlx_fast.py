@@ -22,7 +22,7 @@ import subprocess
 import time
 
 import mlx.core as mx
-import mlx.nn as nn
+from mlx import nn
 
 from metalgrad.ops import adaln, cross_entropy, group_norm, layer_norm, rms_norm
 
@@ -108,7 +108,7 @@ def main() -> None:
     g_o = mx.grad(sq(adaln), argnums=(0, 1, 2))
     g_r = mx.grad(sq(adaln_mlx), argnums=(0, 1, 2))
     row("adaln fwd+bwd", lambda: g_o(x, sc, sh), lambda: g_r(x, sc, sh))
-    del x
+    x = None        # free it before the logits
 
     N, V = (256, 8000) if args.small else (1024, 32000)
     logits = mx.random.normal((N, V))

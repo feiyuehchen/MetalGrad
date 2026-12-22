@@ -17,9 +17,6 @@ from __future__ import annotations
 
 import mlx.core as mx
 
-from metalgrad.differentiable import differentiable
-
-
 # ─── L1 loss ─────────────────────────────────────────────────────────────────
 
 @mx.compile
@@ -103,4 +100,4 @@ def l2_normalize(x: mx.array, eps: float = 1e-12) -> mx.array:
     return _l2_norm_fused(x, float(eps))
 
 
-__all__ = ["l1_loss", "smooth_l1_loss", "cosine_loss", "l2_normalize"]
+__all__ = ["cosine_loss", "l1_loss", "l2_normalize", "smooth_l1_loss"]

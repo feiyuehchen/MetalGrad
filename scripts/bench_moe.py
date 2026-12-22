@@ -23,8 +23,8 @@ import sys
 import time
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
+from mlx import nn
 
 from metalgrad.ops import moe_dispatch, topk_router
 from metalgrad.ops.moe import bucket_plan

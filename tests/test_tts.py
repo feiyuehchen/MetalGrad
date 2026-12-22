@@ -9,7 +9,6 @@ import tempfile
 from pathlib import Path
 
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.utils
 import numpy as np
 import pytest
@@ -17,8 +16,18 @@ import pytest
 from metalgrad.finetune.data import IGNORE_INDEX
 from metalgrad.finetune.lora import apply_lora, merge_lora
 from metalgrad.finetune.models.qwen3_tts import (
-    Qwen3TTSConfig, Qwen3TTSTalker, _hf_key, _our_key, collate, encode_text,
-    export_checkpoint, layout, load_qwen3_tts, load_tts_jsonl, tts_batches, tts_loss,
+    Qwen3TTSConfig,
+    Qwen3TTSTalker,
+    _hf_key,
+    _our_key,
+    collate,
+    encode_text,
+    export_checkpoint,
+    layout,
+    load_qwen3_tts,
+    load_tts_jsonl,
+    tts_batches,
+    tts_loss,
 )
 from metalgrad.finetune.sft import SFTConfig, train_sft
 

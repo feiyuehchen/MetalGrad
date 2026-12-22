@@ -42,7 +42,6 @@ import mlx.core as mx
 
 from metalgrad.differentiable import differentiable
 
-
 # ─── Forward kernel ──────────────────────────────────────────────────────────
 
 _KL_FWD_SRC = """

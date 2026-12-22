@@ -1,7 +1,7 @@
 """Dataset loading and tokenization for SFT / DPO / PPO."""
 from __future__ import annotations
 
-from typing import Iterator
+from collections.abc import Iterator
 
 import mlx.core as mx
 import numpy as np
@@ -21,9 +21,10 @@ def load_tokenizer(model_name_or_path: str):
     is loaded directly instead."""
     try:
         from transformers import AutoTokenizer, PreTrainedTokenizerFast
-    except ImportError:
-        raise ImportError("pip install transformers  # needed for tokenizer loading")
+    except ImportError as err:
+        raise ImportError("pip install transformers  # needed for tokenizer loading") from err
     from pathlib import Path
+
     from metalgrad.finetune.models.loader import _resolve_model_path
 
     try:
@@ -78,8 +79,8 @@ def load_sft_dataset(
     """
     try:
         from datasets import load_dataset
-    except ImportError:
-        raise ImportError("pip install datasets  # needed for dataset loading")
+    except ImportError as err:
+        raise ImportError("pip install datasets  # needed for dataset loading") from err
 
     ds = load_dataset(dataset_name, split=split)
     if max_samples:
@@ -123,8 +124,8 @@ def load_dpo_dataset(
     """
     try:
         from datasets import load_dataset
-    except ImportError:
-        raise ImportError("pip install datasets")
+    except ImportError as err:
+        raise ImportError("pip install datasets") from err
 
     ds = load_dataset(dataset_name, split=split)
     if max_samples:

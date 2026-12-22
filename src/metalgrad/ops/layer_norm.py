@@ -15,7 +15,6 @@ import mlx.core as mx
 
 from metalgrad.differentiable import differentiable
 
-
 _LN_FWD_SRC = """
     // One SIMD per row, striped scalar layout. C % 32 == 0.
     // Accumulate in float, cast to T on write (dtype-agnostic).
@@ -152,7 +151,7 @@ def _layer_norm_bwd_fused(x, weight, gy, eps_arr):
 
 @_layer_norm_inner.vjp
 def _layer_norm_vjp(primals, cotangent, output):
-    x, weight, bias, eps = primals
+    x, weight, _bias, eps = primals
     gy = cotangent
     eps_arr = mx.array([float(eps)], dtype=x.dtype)
     gx, gw_contrib, gb_contrib = _layer_norm_bwd_fused(x, weight, gy, eps_arr)

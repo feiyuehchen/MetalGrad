@@ -5,9 +5,9 @@ import os
 from pathlib import Path
 
 import mlx.core as mx
-import mlx.nn as nn
+from mlx import nn
 
-from .config import ModelConfig, KNOWN_CONFIGS
+from .config import KNOWN_CONFIGS, ModelConfig
 from .transformer import CausalLM
 
 
@@ -59,8 +59,7 @@ def _hf_key_to_our_key(hf_key: str) -> str:
     Ours: lm_head.weight
     """
     k = hf_key
-    if k.startswith("model."):
-        k = k[len("model."):]
+    k = k.removeprefix("model.")
     if k == "norm.weight":
         k = "norm_weight"
     for i_str in _layer_norm_suffixes:

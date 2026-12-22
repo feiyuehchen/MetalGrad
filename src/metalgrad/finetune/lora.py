@@ -22,12 +22,12 @@ the index with ``set_loop``.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.utils
+from mlx import nn
 
 
 class LoRALinear(nn.Module):
@@ -313,7 +313,15 @@ def load_lora(model: nn.Module, path: str | Path):
 
 
 __all__ = [
-    "LoRALinear", "LoopLoRALinear", "apply_lora", "apply_loop_lora",
-    "set_loop", "loop_aware_modules", "unfreeze_adapters", "trainable_count",
-    "merge_lora", "save_lora", "load_lora",
+    "LoRALinear",
+    "LoopLoRALinear",
+    "apply_loop_lora",
+    "apply_lora",
+    "load_lora",
+    "loop_aware_modules",
+    "merge_lora",
+    "save_lora",
+    "set_loop",
+    "trainable_count",
+    "unfreeze_adapters",
 ]

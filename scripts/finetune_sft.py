@@ -9,11 +9,15 @@ from __future__ import annotations
 import argparse
 import time
 
-from metalgrad.finetune.models import load_model
-from metalgrad.finetune.lora import apply_lora, trainable_count
 from metalgrad.finetune.data import load_sft_dataset, load_tokenizer
-from metalgrad.finetune.sft import train_sft, SFTConfig
-from metalgrad.finetune.memory import get_memory_mb, estimate_training_memory_mb, check_memory_budget
+from metalgrad.finetune.lora import apply_lora, trainable_count
+from metalgrad.finetune.memory import (
+    check_memory_budget,
+    estimate_training_memory_mb,
+    get_memory_mb,
+)
+from metalgrad.finetune.models import load_model
+from metalgrad.finetune.sft import SFTConfig, train_sft
 
 
 def main():
@@ -49,7 +53,7 @@ def main():
 
     # Apply LoRA
     targets = args.target_modules.split(",")
-    n_lora = apply_lora(model, target_modules=targets, rank=args.rank, alpha=args.alpha)
+    apply_lora(model, target_modules=targets, rank=args.rank, alpha=args.alpha)
     trainable, total = trainable_count(model)
     print(f"  LoRA: rank={args.rank}, targets={targets}")
     print(f"  trainable: {trainable/1e3:.1f}K / {total/1e6:.1f}M ({100*trainable/total:.2f}%)")

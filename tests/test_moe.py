@@ -9,7 +9,11 @@ import numpy as np
 import pytest
 
 from metalgrad.ops import (
-    NGramHash, moe_dispatch, ngram_embedding, ngram_ids, topk_router,
+    NGramHash,
+    moe_dispatch,
+    ngram_embedding,
+    ngram_ids,
+    topk_router,
 )
 from metalgrad.ops.moe import bucket_plan
 

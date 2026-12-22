@@ -93,4 +93,4 @@ def swiglu_ffn_unfused(x: mx.array, W_gate: mx.array, W_up: mx.array,
     return y
 
 
-__all__ = ["swiglu_ffn", "swiglu_ffn_unfused", "stack_gate_up"]
+__all__ = ["stack_gate_up", "swiglu_ffn", "swiglu_ffn_unfused"]

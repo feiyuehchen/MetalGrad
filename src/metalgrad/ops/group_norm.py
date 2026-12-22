@@ -36,7 +36,6 @@ import mlx.core as mx
 
 from metalgrad.differentiable import differentiable
 
-
 _GN_FWD_SRC = """
     // Each TG = one SIMD (32 threads).
     // One row of work = one (batch, time, group) triple.

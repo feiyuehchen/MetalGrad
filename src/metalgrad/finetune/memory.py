@@ -104,9 +104,9 @@ def clear_cache():
 
 
 __all__ = [
-    "get_memory_mb",
-    "estimate_training_memory_mb",
     "check_memory_budget",
-    "log_memory",
     "clear_cache",
+    "estimate_training_memory_mb",
+    "get_memory_mb",
+    "log_memory",
 ]

@@ -37,12 +37,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.utils
 import numpy as np
+from mlx import nn
 
-from metalgrad.ops import cross_entropy, rms_norm
 from metalgrad.finetune.data import IGNORE_INDEX
+from metalgrad.ops import cross_entropy, rms_norm
+
 from .config import ModelConfig
 from .looped import check_coverage
 from .transformer import TransformerBlock, causal_mask, run_blocks
@@ -90,7 +91,7 @@ class Qwen3TTSConfig:
     codec_language_id: dict = field(default_factory=dict)
 
     @classmethod
-    def from_dict(cls, d: dict) -> "Qwen3TTSConfig":
+    def from_dict(cls, d: dict) -> Qwen3TTSConfig:
         t = d["talker_config"]
         if d.get("tokenizer_type", "qwen3_tts_tokenizer_12hz") != "qwen3_tts_tokenizer_12hz":
             raise NotImplementedError(f"tokenizer_type {d['tokenizer_type']!r}")
@@ -109,7 +110,7 @@ class Qwen3TTSConfig:
         )
 
     @classmethod
-    def from_json(cls, path: str | Path) -> "Qwen3TTSConfig":
+    def from_json(cls, path: str | Path) -> Qwen3TTSConfig:
         with open(path) as f:
             return cls.from_dict(json.load(f))
 
@@ -426,6 +427,7 @@ def export_checkpoint(model: Qwen3TTSTalker, source: str, out_dir: str | Path,
     ``custom_voice``, which is how the upstream package names a
     fine-tuned voice (``generate_custom_voice(speaker=...)``)."""
     import shutil
+
     from .loader import _resolve_model_path
 
     src = _resolve_model_path(source)
@@ -471,7 +473,15 @@ def export_checkpoint(model: Qwen3TTSTalker, source: str, out_dir: str | Path,
 
 
 __all__ = [
-    "Qwen3TTSConfig", "Qwen3TTSTalker", "CodePredictor", "tts_loss",
-    "encode_text", "load_tts_jsonl", "layout", "collate", "tts_batches",
-    "load_qwen3_tts", "export_checkpoint",
+    "CodePredictor",
+    "Qwen3TTSConfig",
+    "Qwen3TTSTalker",
+    "collate",
+    "encode_text",
+    "export_checkpoint",
+    "layout",
+    "load_qwen3_tts",
+    "load_tts_jsonl",
+    "tts_batches",
+    "tts_loss",
 ]

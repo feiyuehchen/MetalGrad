@@ -13,12 +13,16 @@ from __future__ import annotations
 
 import mlx.core as mx
 import numpy as np
-
 from bench_topk_ngram import ab, show
+
 from metalgrad.ops import NGramHash, ngram_ids, topk, topk_router
 from metalgrad.ops.indexer import (
-    compression_counts, compression_groups, indexer_mask, indexer_scores,
-    select_compression_indices, selection_mask,
+    compression_counts,
+    compression_groups,
+    indexer_mask,
+    indexer_scores,
+    select_compression_indices,
+    selection_mask,
 )
 
 

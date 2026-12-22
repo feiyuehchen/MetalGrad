@@ -10,15 +10,15 @@ Components:
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Callable
 
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.utils
+from mlx import nn
 
-from metalgrad.ops import cross_entropy_per_token, clip_grad_norm, adamw_step
 from metalgrad.finetune.memory import clear_cache, get_memory_mb
+from metalgrad.ops import adamw_step, clip_grad_norm, cross_entropy_per_token
 
 
 @dataclass
@@ -178,7 +178,6 @@ def collect_rollout(
         values = value_head(hidden).squeeze(0)
         mx.eval(old_log_probs, values)
 
-        prompt_len = len(prompt_ids)
         response_len = len(response_tokens)
         reward = reward_fn(response_tokens, prompt_ids.tolist())
         per_step_rewards = [0.0] * (T - 1) + [reward]
@@ -265,7 +264,7 @@ def train_ppo(
         avg_reward = sum(sum(s.rewards) for s in rollout) / len(rollout)
         avg_response_len = sum(len(s.response_ids) for s in rollout) / len(rollout)
 
-        for ppo_epoch in range(cfg.epochs_per_rollout):
+        for _ppo_epoch in range(cfg.epochs_per_rollout):
             for sample in rollout:
                 full_ids = sample.full_ids[None]
                 full_labels = sample.full_labels[None]

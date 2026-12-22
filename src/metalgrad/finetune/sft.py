@@ -6,12 +6,12 @@ import time
 from dataclasses import dataclass
 
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.utils
+from mlx import nn
 
-from metalgrad.ops import cross_entropy, clip_grad_norm, adamw_step
 from metalgrad.finetune.data import IGNORE_INDEX
-from metalgrad.finetune.memory import log_memory, clear_cache
+from metalgrad.finetune.memory import clear_cache, log_memory
+from metalgrad.ops import adamw_step, clip_grad_norm, cross_entropy
 
 
 @dataclass

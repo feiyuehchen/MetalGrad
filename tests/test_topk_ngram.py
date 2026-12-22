@@ -11,7 +11,10 @@ import pytest
 
 from metalgrad.ops import NGramHash, ngram_embedding, ngram_ids, topk, topk_router
 from metalgrad.ops.ngram_embedding import (
-    ngram_compact_rows, ngram_embedding_delta, ngram_ids_numpy, ngram_merge_delta,
+    ngram_compact_rows,
+    ngram_embedding_delta,
+    ngram_ids_numpy,
+    ngram_merge_delta,
 )
 
 IMPLS = ["metal", "mx"]

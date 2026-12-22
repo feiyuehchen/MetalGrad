@@ -20,7 +20,12 @@ import mlx.core as mx
 import numpy as np
 
 from metalgrad.ops import (
-    NGramHash, ngram_compact_rows, ngram_embedding, ngram_embedding_delta, ngram_ids, topk,
+    NGramHash,
+    ngram_compact_rows,
+    ngram_embedding,
+    ngram_embedding_delta,
+    ngram_ids,
+    topk,
 )
 
 

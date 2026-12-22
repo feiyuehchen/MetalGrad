@@ -37,7 +37,6 @@ import mlx.core as mx
 
 from metalgrad.differentiable import differentiable
 
-
 _ADALN_FWD_SRC = """
     // Each TG = one SIMD (32 threads), one row of x (length C).
     // x is logically (B, R, C); row index r in [0, B*R). batch = r / R.

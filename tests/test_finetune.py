@@ -12,16 +12,25 @@ import tempfile
 from pathlib import Path
 
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.utils
 import numpy as np
+from mlx import nn
 
 from metalgrad.finetune.data import IGNORE_INDEX, batch_iterator
 from metalgrad.finetune.dpo import (
-    DPOConfig, compute_log_probs, dpo_loss, precompute_ref_logprobs, train_dpo,
+    DPOConfig,
+    compute_log_probs,
+    dpo_loss,
+    precompute_ref_logprobs,
+    train_dpo,
 )
 from metalgrad.finetune.lora import (
-    LoRALinear, apply_lora, load_lora, merge_lora, save_lora, trainable_count,
+    LoRALinear,
+    apply_lora,
+    load_lora,
+    merge_lora,
+    save_lora,
+    trainable_count,
 )
 from metalgrad.finetune.models import CausalLM, ModelConfig, load_model
 from metalgrad.finetune.models.loader import _hf_cache_dirs, _resolve_model_path

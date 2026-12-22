@@ -9,11 +9,18 @@ This is the v0.1 acceptance bench: every shipped op should be at least
 from __future__ import annotations
 
 import time
-import numpy as np
+
 import mlx.core as mx
+import numpy as np
 
 from metalgrad.ops import (
-    matmul, rms_norm, conv1d, conv2d, depthwise_conv2d, layer_norm, attention,
+    attention,
+    conv1d,
+    conv2d,
+    depthwise_conv2d,
+    layer_norm,
+    matmul,
+    rms_norm,
 )
 
 ITERS = 5
@@ -36,15 +43,6 @@ def tmin(fn) -> float:
         mx.eval(y)
         samples.append((time.perf_counter() - t0) * 1000)
     return min(samples)
-
-
-def tmin_grad(fn) -> float:
-    """fn() returns a scalar loss. We time mx.grad(...) + eval."""
-    for _ in range(WARMUP):
-        gs = mx.grad(fn, argnums=tuple(range(fn.__code__.co_argcount)))(*fn.__defaults__) \
-            if False else None
-    # The above is awkward; we just inline-time below via the caller.
-    raise NotImplementedError("use case_grad instead")
 
 
 def case_fwd(name, ours_fn, mx_fn, *args):

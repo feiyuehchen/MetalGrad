@@ -25,15 +25,20 @@ from __future__ import annotations
 from pathlib import Path
 
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.utils
 import numpy as np
+from mlx import nn
 
-from metalgrad.ops import rms_norm
 from metalgrad.finetune.lora import (
-    LoopLoRALinear, _set_nested_attr, _walk_modules, loop_aware_modules,
-    set_loop, unfreeze_adapters,
+    LoopLoRALinear,
+    _set_nested_attr,
+    _walk_modules,
+    loop_aware_modules,
+    set_loop,
+    unfreeze_adapters,
 )
+from metalgrad.ops import rms_norm
+
 from .config import ModelConfig
 from .transformer import CausalLM, TransformerBlock, causal_mask, run_blocks
 
@@ -353,7 +358,7 @@ def ouro_config(path: str | Path) -> tuple[ModelConfig, int]:
 
 def _ouro_key(hf_key: str) -> str | None:
     """Ouro state-dict key -> LoopedCausalLM parameter name."""
-    k = hf_key[len("model."):] if hf_key.startswith("model.") else hf_key
+    k = hf_key.removeprefix("model.")
     if k == "norm.weight":
         return "norm_weight"
     if k.startswith("layers."):
@@ -406,4 +411,4 @@ def check_coverage(model: nn.Module, weights: dict, source: str) -> None:
             f"shape mismatch={bad[:5]} ({len(bad)})")
 
 
-__all__ = ["LoopedCausalLM", "loopify", "load_ouro", "ouro_config", "check_coverage"]
+__all__ = ["LoopedCausalLM", "check_coverage", "load_ouro", "loopify", "ouro_config"]

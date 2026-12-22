@@ -6,8 +6,8 @@ Reference: `mlx.nn.losses.cross_entropy` (and plain mx ops for masking).
 from __future__ import annotations
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
+from mlx import nn
 
 from metalgrad.ops import cross_entropy, cross_entropy_per_token
 from metalgrad.testing import gradcheck, vjp_check

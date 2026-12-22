@@ -9,12 +9,16 @@ from __future__ import annotations
 import math
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 import pytest
+from mlx import nn
 
 from metalgrad.ops import (
-    rope_linear_pi, rope_llama3, rope_ntk_aware, rope_standard, rope_yarn,
+    rope_linear_pi,
+    rope_llama3,
+    rope_ntk_aware,
+    rope_standard,
+    rope_yarn,
 )
 
 D, T = 64, 40

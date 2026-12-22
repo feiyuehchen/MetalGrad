@@ -30,7 +30,6 @@ import mlx.core as mx
 
 from metalgrad.differentiable import differentiable
 
-
 _RMS_FWD_SRC = """
     // One SIMD per row, striped scalar layout. C % 32 == 0 required.
     //

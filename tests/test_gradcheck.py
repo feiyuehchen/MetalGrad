@@ -15,15 +15,33 @@ import mlx.core as mx
 import numpy as np
 
 from metalgrad.ops import (
-    matmul, rms_norm, conv1d, conv2d, depthwise_conv2d, layer_norm, attention,
-    swiglu, geglu, squared_relu, log_sigmoid,
-    cross_entropy, cross_entropy_per_token, mse, kl_div_logits,
-    rope_standard, rope_llama3, rope_yarn,
     adaln,
-    group_norm, l1_loss, smooth_l1_loss, cosine_loss, l2_normalize, sinusoidal_pe,
+    attention,
+    conv1d,
+    conv2d,
+    cosine_loss,
+    cross_entropy,
+    cross_entropy_per_token,
+    depthwise_conv2d,
+    geglu,
+    group_norm,
+    kl_div_logits,
+    l1_loss,
+    l2_normalize,
+    layer_norm,
+    log_sigmoid,
+    matmul,
+    mse,
+    rms_norm,
+    rope_llama3,
+    rope_standard,
+    rope_yarn,
+    sinusoidal_pe,
+    smooth_l1_loss,
+    squared_relu,
+    swiglu,
 )
 from metalgrad.testing import gradcheck
-
 
 RNG = np.random.default_rng(0)
 SCALE = 0.3

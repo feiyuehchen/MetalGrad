@@ -16,10 +16,11 @@ how a weight-shared (looped) block keeps one norm per loop.
 from __future__ import annotations
 
 import mlx.core as mx
-import mlx.nn as nn
+from mlx import nn
 
-from metalgrad.ops import rms_norm, attention, swiglu, rope_standard, rope_llama3
 from metalgrad.finetune.lora import loop_aware_modules, set_loop
+from metalgrad.ops import attention, rms_norm, rope_llama3, rope_standard, swiglu
+
 from .config import ModelConfig
 
 

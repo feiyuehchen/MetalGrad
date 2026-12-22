@@ -20,14 +20,18 @@ import time
 
 import mlx.core as mx
 
-from metalgrad.finetune.data import load_sft_dataset, load_text_dataset, load_tokenizer
+from metalgrad.finetune.data import (
+    IGNORE_INDEX,
+    load_sft_dataset,
+    load_text_dataset,
+    load_tokenizer,
+)
 from metalgrad.finetune.lora import apply_loop_lora, apply_lora, trainable_count
 from metalgrad.finetune.memory import get_memory_mb
 from metalgrad.finetune.models import load_model, load_ouro, loopify
 from metalgrad.finetune.models.loader import _quantize_safe, _resolve_model_path
 from metalgrad.finetune.sft import SFTConfig, evaluate, train_sft
 from metalgrad.ops import cross_entropy
-from metalgrad.finetune.data import IGNORE_INDEX
 
 ALL_LINEARS = "q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj"
 

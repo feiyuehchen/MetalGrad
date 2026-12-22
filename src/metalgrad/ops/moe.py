@@ -21,7 +21,7 @@ API:
 from __future__ import annotations
 
 import mlx.core as mx
-import mlx.nn as nn
+from mlx import nn
 
 
 def _dense(x, idx, w, gate_up, down):
@@ -87,4 +87,4 @@ def moe_dispatch(x: mx.array, idx: mx.array, weights: mx.array,
     return mx.sum(picked * weights[..., None].astype(out.dtype), axis=1)
 
 
-__all__ = ["moe_dispatch", "bucket_plan"]
+__all__ = ["bucket_plan", "moe_dispatch"]

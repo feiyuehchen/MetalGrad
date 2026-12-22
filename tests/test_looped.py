@@ -9,17 +9,27 @@ import tempfile
 from pathlib import Path
 
 import mlx.core as mx
-import mlx.nn as nn
 import mlx.utils
 import numpy as np
 import pytest
+from mlx import nn
 
 from metalgrad.finetune.lora import (
-    LoopLoRALinear, LoRALinear, apply_lora, apply_loop_lora, load_lora,
-    merge_lora, save_lora, trainable_count,
+    LoopLoRALinear,
+    LoRALinear,
+    apply_loop_lora,
+    apply_lora,
+    load_lora,
+    merge_lora,
+    save_lora,
+    trainable_count,
 )
 from metalgrad.finetune.models import (
-    CausalLM, LoopedCausalLM, ModelConfig, load_ouro, loopify,
+    CausalLM,
+    LoopedCausalLM,
+    ModelConfig,
+    load_ouro,
+    loopify,
 )
 from metalgrad.finetune.models.looped import _ouro_key
 from metalgrad.finetune.sft import SFTConfig, default_loss, train_sft
@@ -40,7 +50,7 @@ def _lm(seed=0, **kw) -> CausalLM:
     mx.random.seed(seed)
     model = CausalLM(_cfg(**kw))
     # distinct norm weights per layer, so tying them would be visible
-    for i, layer in enumerate(model.layers):
+    for layer in model.layers:
         layer.input_layernorm_weight = 1.0 + 0.1 * mx.random.normal((64,))
         layer.post_attention_layernorm_weight = 1.0 + 0.1 * mx.random.normal((64,))
     mx.eval(model.parameters())

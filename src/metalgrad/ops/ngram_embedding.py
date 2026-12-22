@@ -83,7 +83,7 @@ class NGramHash:
     @classmethod
     def build(cls, *, vocab_size: int, ngram_size: int, heads_per_ngram: int,
               vocab_size_base: int, eos_token_id: int, seed: int = 1234,
-              layer_index: int = 0) -> "NGramHash":
+              layer_index: int = 0) -> NGramHash:
         limit = ((1 << 63) - 1) // max(vocab_size, 1)
         half = max(1, limit // 2)
         base_seed = seed + _PRIME_1 * layer_index
@@ -366,5 +366,12 @@ def ngram_merge_delta(table: mx.array, rows, delta: mx.array) -> mx.array:
     return table.at[mx.array(np.asarray(rows))].add(delta.astype(table.dtype))
 
 
-__all__ = ["NGramHash", "ngram_ids", "ngram_ids_numpy", "ngram_embedding",
-           "ngram_compact_rows", "ngram_embedding_delta", "ngram_merge_delta"]
+__all__ = [
+    "NGramHash",
+    "ngram_compact_rows",
+    "ngram_embedding",
+    "ngram_embedding_delta",
+    "ngram_ids",
+    "ngram_ids_numpy",
+    "ngram_merge_delta",
+]

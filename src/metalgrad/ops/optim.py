@@ -25,10 +25,9 @@ What's here:
 """
 from __future__ import annotations
 
-from typing import Sequence
+from collections.abc import Sequence
 
 import mlx.core as mx
-
 
 # ─── AdamW fused step ────────────────────────────────────────────────────────
 
@@ -119,4 +118,4 @@ def clip_grad_norm(grads: Sequence[mx.array], max_norm: float,
     return total_norm, scaled
 
 
-__all__ = ["adamw_step", "ema_update", "clip_grad_norm"]
+__all__ = ["adamw_step", "clip_grad_norm", "ema_update"]

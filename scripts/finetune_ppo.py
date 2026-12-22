@@ -7,13 +7,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import numpy as np
 
 import mlx.core as mx
+import numpy as np
 
-from metalgrad.finetune.models import load_model
 from metalgrad.finetune.lora import apply_lora, trainable_count
-from metalgrad.finetune.ppo import train_ppo, ValueHead, heuristic_reward, PPOConfig
+from metalgrad.finetune.models import load_model
+from metalgrad.finetune.ppo import PPOConfig, ValueHead, heuristic_reward, train_ppo
 
 
 def main():
