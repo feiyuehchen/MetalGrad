@@ -8,8 +8,11 @@ argument: a (dims/2,) array of angular frequencies. Every RoPE
 frequencies — the rotation kernel itself is unchanged.
 
 This module supplies the frequency-table builders plus thin wrappers
-that call `mx.fast.rope(x, dims, freqs=..., base=None)` for each
-variant. Backward flows through `mx.fast.rope` natively.
+that call `mx.fast.rope` for each variant. Backward flows through
+`mx.fast.rope` natively. The builders return angular frequencies θ_i
+(angle = position · θ_i); `mx.fast.rope(freqs=)` takes 1/θ_i, and the
+wrappers do that conversion. The table is float32 whatever the dtype
+of the activations.
 
 Variants implemented (all from public papers / model cards):
 
@@ -149,14 +152,23 @@ def rope_freqs_llama3(dims: int,
 
 def _rope_with_freqs(x: mx.array, dims: int, freqs: mx.array,
                      offset: int = 0, traditional: bool = False) -> mx.array:
+    """Rotate ``x`` by angles ``position * freqs``.
+
+    ``freqs`` are angular frequencies θ_i, as the builders above return
+    them. `mx.fast.rope` wants the reciprocal: its ``freqs`` argument is
+    1/θ_i (with ``base`` it builds ``base^(2i/dims)`` and inverts it
+    internally), so the reciprocal is taken here. Passing θ_i itself
+    rotates by ``position / θ_i`` and no pretrained model survives that.
+    """
     return mx.fast.rope(x, dims=dims, traditional=traditional,
-                        base=None, scale=1.0, offset=offset, freqs=freqs)
+                        base=None, scale=1.0, offset=offset,
+                        freqs=1.0 / freqs.astype(mx.float32))
 
 
 def rope_standard(x: mx.array, dims: int, *, base: float = 10000.0,
                   offset: int = 0, traditional: bool = False) -> mx.array:
     return _rope_with_freqs(x, dims,
-                            rope_freqs_standard(dims, base, x.dtype),
+                            rope_freqs_standard(dims, base),
                             offset, traditional)
 
 
@@ -164,7 +176,7 @@ def rope_linear_pi(x: mx.array, dims: int, *, scale: float = 4.0,
                    base: float = 10000.0, offset: int = 0,
                    traditional: bool = False) -> mx.array:
     return _rope_with_freqs(x, dims,
-                            rope_freqs_linear_pi(dims, scale, base, x.dtype),
+                            rope_freqs_linear_pi(dims, scale, base),
                             offset, traditional)
 
 
@@ -172,7 +184,7 @@ def rope_ntk_aware(x: mx.array, dims: int, *, scale: float = 4.0,
                    base: float = 10000.0, offset: int = 0,
                    traditional: bool = False) -> mx.array:
     return _rope_with_freqs(x, dims,
-                            rope_freqs_ntk_aware(dims, scale, base, x.dtype),
+                            rope_freqs_ntk_aware(dims, scale, base),
                             offset, traditional)
 
 
@@ -187,7 +199,7 @@ def rope_yarn(x: mx.array, dims: int, *,
     return _rope_with_freqs(
         x, dims,
         rope_freqs_yarn(dims, original_max_pos, scale, beta_fast, beta_slow,
-                        base, x.dtype),
+                        base),
         offset, traditional)
 
 
@@ -202,7 +214,7 @@ def rope_llama3(x: mx.array, dims: int, *,
     return _rope_with_freqs(
         x, dims,
         rope_freqs_llama3(dims, factor, low_freq_factor, high_freq_factor,
-                          original_max_pos, base, x.dtype),
+                          original_max_pos, base),
         offset, traditional)
 
 
