@@ -13,6 +13,11 @@ Usage::
                rank=16, bits=4)
     # train ...
     save_lora(model, "lora_weights.npz")
+
+For a weight-shared (looped) block, ``LoopLoRALinear`` keeps one adapter
+per loop on the same frozen base: ``y = base(x) + (x @ A[i]) @ B[i] * scale``
+on loop ``i``. ``apply_loop_lora`` installs it; the looped model moves
+the index with ``set_loop``.
 """
 from __future__ import annotations
 
@@ -57,6 +62,62 @@ class LoRALinear(nn.Module):
         y_base = self.base(x)
         lora_out = (x @ self.lora_a) @ self.lora_b * self.scale
         return y_base + lora_out
+
+
+def _linear_dims(base) -> tuple[int, int, mx.Dtype]:
+    """(in_dim, out_dim, compute dtype) of a plain or quantized linear."""
+    if isinstance(base, nn.QuantizedLinear):
+        return (base.weight.shape[1] * (32 // base.bits), base.weight.shape[0],
+                base.scales.dtype)
+    return base.weight.shape[1], base.weight.shape[0], base.weight.dtype
+
+
+class LoopLoRALinear(nn.Module):
+    """One low-rank adapter per loop on a frozen, weight-shared linear.
+
+    ``lora_a`` is (n_loops, in, rank) and ``lora_b`` (n_loops, rank, out).
+    The active row is ``self._loop``, set through `set_loop` by the model
+    that owns the loop. With ``lora_b`` at zero every loop is the base
+    layer, so a freshly wrapped looped model is unchanged.
+    """
+
+    def __init__(
+        self,
+        base: nn.Linear | nn.QuantizedLinear,
+        n_loops: int,
+        rank: int = 16,
+        alpha: float = 16.0,
+    ):
+        super().__init__()
+        in_dim, out_dim, dtype = _linear_dims(base)
+        self.base = base
+        self.lora_a = (mx.random.normal((n_loops, in_dim, rank))
+                       * (1.0 / math.sqrt(rank))).astype(dtype)
+        self.lora_b = mx.zeros((n_loops, rank, out_dim), dtype=dtype)
+        self.scale = alpha / rank
+        self._loop = 0
+
+    @property
+    def n_loops(self) -> int:
+        return self.lora_a.shape[0]
+
+    def __call__(self, x: mx.array) -> mx.array:
+        i = self._loop
+        return self.base(x) + (x @ self.lora_a[i]) @ self.lora_b[i] * self.scale
+
+
+def set_loop(modules, index: int) -> None:
+    """Point every loop-aware module in ``modules`` at loop ``index``."""
+    for m in modules:
+        m._loop = index
+
+
+def loop_aware_modules(root: nn.Module) -> list:
+    """Every module under ``root`` (itself included) that has a ``_loop``
+    index: `LoopLoRALinear` adapters and blocks with per-loop norms."""
+    found = [root] if hasattr(root, "_loop") else []
+    found += [m for _, m in _walk_modules(root) if hasattr(m, "_loop")]
+    return found
 
 
 def _walk_modules(model: nn.Module, prefix: str = ""):
@@ -131,11 +192,54 @@ def apply_lora(
         _set_nested_attr(model, name, wrapped)
 
     model.freeze()
-    for _, module in _walk_modules(model):
-        if isinstance(module, LoRALinear):
-            module.unfreeze(keys=["lora_a", "lora_b"], recurse=False)
+    unfreeze_adapters(model)
 
     return lora_count
+
+
+def apply_loop_lora(
+    model: nn.Module,
+    blocks: Sequence[nn.Module],
+    n_loops: int,
+    target_modules: Sequence[str] = ("q_proj", "v_proj", "gate_proj", "up_proj"),
+    rank: int = 16,
+    alpha: float = 16.0,
+    freeze: bool = True,
+) -> int:
+    """Wrap the target linears of the weight-shared ``blocks`` with one
+    LoRA adapter per loop (`LoopLoRALinear`).
+
+    ``model`` is the owner of ``blocks``. With ``freeze`` the whole model
+    is frozen first and only adapters stay trainable: the new per-loop
+    ones and any `LoRALinear` already installed elsewhere (e.g. on the
+    non-looped layers by `apply_lora`, which must then run *before* this
+    function). Returns the number of per-loop adapter parameters added.
+    """
+    count = 0
+    for block in blocks:
+        replacements = []
+        for name, module in _walk_modules(block):
+            if not isinstance(module, (nn.Linear, nn.QuantizedLinear)):
+                continue
+            if name.rsplit(".", 1)[-1] not in target_modules:
+                continue
+            wrapped = LoopLoRALinear(module, n_loops, rank=rank, alpha=alpha)
+            replacements.append((name, wrapped))
+            count += wrapped.lora_a.size + wrapped.lora_b.size
+        for name, wrapped in replacements:
+            _set_nested_attr(block, name, wrapped)
+
+    if freeze:
+        model.freeze()
+        unfreeze_adapters(model)
+    return count
+
+
+def unfreeze_adapters(model: nn.Module) -> None:
+    """Make every LoRA adapter (shared and per-loop) trainable."""
+    for _, module in _walk_modules(model):
+        if isinstance(module, (LoRALinear, LoopLoRALinear)):
+            module.unfreeze(keys=["lora_a", "lora_b"], recurse=False)
 
 
 def trainable_count(model: nn.Module) -> tuple[int, int]:
@@ -149,6 +253,11 @@ def merge_lora(model: nn.Module):
     """Merge LoRA adapters back into base weights (dequantize if needed)."""
     replacements = []
     for name, module in _walk_modules(model):
+        if isinstance(module, LoopLoRALinear):
+            raise ValueError(
+                f"{name}: per-loop adapters cannot be merged into a shared "
+                "weight (each loop has a different delta). Keep the adapter "
+                "file, or unroll the loop into separate layers first.")
         if not isinstance(module, LoRALinear):
             continue
         base = module.base
@@ -204,6 +313,7 @@ def load_lora(model: nn.Module, path: str | Path):
 
 
 __all__ = [
-    "LoRALinear", "apply_lora", "trainable_count",
+    "LoRALinear", "LoopLoRALinear", "apply_lora", "apply_loop_lora",
+    "set_loop", "loop_aware_modules", "unfreeze_adapters", "trainable_count",
     "merge_lora", "save_lora", "load_lora",
 ]

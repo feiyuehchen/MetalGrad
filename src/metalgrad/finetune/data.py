@@ -13,12 +13,54 @@ IGNORE_INDEX = -100
 
 
 def load_tokenizer(model_name_or_path: str):
-    """Load a HuggingFace tokenizer."""
+    """Load a Hugging Face tokenizer, from the local snapshot when there
+    is one, and without running code from the model repository.
+
+    A repo that ships its own config class (``auto_map``, e.g. Ouro)
+    makes `AutoTokenizer` ask to execute that code; its ``tokenizer.json``
+    is loaded directly instead."""
     try:
-        from transformers import AutoTokenizer
-        return AutoTokenizer.from_pretrained(model_name_or_path, trust_remote_code=True)
+        from transformers import AutoTokenizer, PreTrainedTokenizerFast
     except ImportError:
         raise ImportError("pip install transformers  # needed for tokenizer loading")
+    from pathlib import Path
+    from metalgrad.finetune.models.loader import _resolve_model_path
+
+    try:
+        path = str(_resolve_model_path(model_name_or_path))
+    except FileNotFoundError:
+        path = model_name_or_path
+    try:
+        return AutoTokenizer.from_pretrained(path, trust_remote_code=False)
+    except Exception:
+        if not (Path(path) / "tokenizer.json").exists():
+            raise
+        return PreTrainedTokenizerFast.from_pretrained(path)
+
+
+def load_text_dataset(
+    path: str,
+    tokenizer,
+    seq_len: int = 512,
+    max_samples: int | None = None,
+) -> list[dict[str, mx.array]]:
+    """One training sample per non-empty line of a UTF-8 text file
+    (a literal ``\\n`` in a line becomes a newline). Same output format
+    as `load_sft_dataset`; needs no network and no `datasets`."""
+    samples = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            text = line.strip().replace("\\n", "\n")
+            if not text:
+                continue
+            tokens = tokenizer.encode(text, add_special_tokens=True)[:seq_len + 1]
+            if len(tokens) < 4:
+                continue
+            samples.append({"input_ids": mx.array(tokens[:-1], dtype=mx.int32),
+                            "labels": mx.array(tokens[1:], dtype=mx.int32)})
+            if max_samples and len(samples) >= max_samples:
+                break
+    return samples
 
 
 def load_sft_dataset(

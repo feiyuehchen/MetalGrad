@@ -22,6 +22,10 @@ class ModelConfig:
     tie_word_embeddings: bool = True
     attention_bias: bool = False
     rope_scaling: dict | None = None
+    # RMSNorm over the head dim of q and k before RoPE (Qwen3-TTS blocks)
+    qk_norm: bool = False
+    # second RMSNorm on each sub-layer output, before the residual (Ouro)
+    sandwich_norm: bool = False
 
     def __post_init__(self):
         # head_dim is a real field (not a derived @property) so that an

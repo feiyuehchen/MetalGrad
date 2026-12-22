@@ -50,26 +50,55 @@ def _init_optimizer_state(model: nn.Module) -> list[tuple[str, mx.array, mx.arra
     return state
 
 
+def default_loss(model: nn.Module, batch: dict) -> mx.array:
+    """Next-token cross-entropy on ``batch["input_ids"]`` / ``batch["labels"]``.
+
+    Mean over real tokens: padded labels (IGNORE_INDEX) add neither loss
+    nor gradient, and do not count in the denominator."""
+    return cross_entropy(model(batch["input_ids"]), batch["labels"],
+                         ignore_index=IGNORE_INDEX)
+
+
+def _default_batches(cfg: SFTConfig):
+    from metalgrad.finetune.data import batch_iterator
+
+    def batches(data, epoch, shuffle=True):
+        return batch_iterator(data, cfg.batch_size,
+                              max_tokens_per_batch=cfg.max_tokens_per_batch,
+                              shuffle=shuffle, seed=epoch)
+    return batches
+
+
 def train_sft(
     model: nn.Module,
     train_data: list[dict],
     val_data: list[dict] | None = None,
     cfg: SFTConfig | None = None,
     save_path: str | None = None,
+    *,
+    loss_fn=None,
+    batch_fn=None,
 ):
     """Run SFT training loop.
 
     Args:
-        model: CausalLM with LoRA applied and base frozen.
+        model: a model with adapters applied and the base frozen.
         train_data: list of {input_ids, labels} dicts from data.load_sft_dataset.
         val_data: optional validation set.
         cfg: training config.
-        save_path: path to save LoRA checkpoints.
+        save_path: path to save LoRA checkpoints: the best one when there
+            is validation data, and always the final one when training
+            ends without a validation save.
+        loss_fn: ``loss_fn(model, batch) -> scalar``. Default: next-token
+            cross-entropy (`default_loss`).
+        batch_fn: ``batch_fn(data, epoch, shuffle=True) -> iterable of
+            batches`` (dicts of arrays). Default: `batch_iterator` padding.
     """
     if cfg is None:
         cfg = SFTConfig()
-
-    from metalgrad.finetune.data import batch_iterator
+    loss_fn = default_loss if loss_fn is None else loss_fn
+    batch_fn = _default_batches(cfg) if batch_fn is None else batch_fn
+    saved = False
 
     if hasattr(model, "gradient_checkpointing"):
         model.gradient_checkpointing = cfg.gradient_checkpointing
@@ -80,12 +109,7 @@ def train_sft(
     print(f"SFT: {len(train_data)} samples, {total_steps} steps, "
           f"lr={cfg.lr}, batch={cfg.batch_size}, seq={cfg.seq_len}")
 
-    def loss_fn(model, input_ids, labels):
-        # mean over real tokens: padded labels (IGNORE_INDEX) add neither
-        # loss nor gradient, and do not count in the denominator
-        return cross_entropy(model(input_ids), labels, ignore_index=IGNORE_INDEX)
-
-    loss_and_grad = nn.value_and_grad(model, loss_fn)
+    loss_and_grad = nn.value_and_grad(model, lambda batch: loss_fn(model, batch))
 
     global_step = 0
     accum_loss = 0.0
@@ -98,12 +122,8 @@ def train_sft(
         epoch_steps = 0
         n_batches = 0
 
-        for batch in batch_iterator(
-            train_data, cfg.batch_size,
-            max_tokens_per_batch=cfg.max_tokens_per_batch,
-            shuffle=True, seed=epoch,
-        ):
-            loss, grads = loss_and_grad(model, batch["input_ids"], batch["labels"])
+        for batch in batch_fn(train_data, epoch):
+            loss, grads = loss_and_grad(batch)
             accum_loss += loss
             # accumulate the gradient trees across micro-batches, not just the loss
             accum_grads = grads if accum_grads is None else \
@@ -150,30 +170,39 @@ def train_sft(
                     clear_cache()
 
                 if val_data and global_step % cfg.eval_every == 0:
-                    val_loss = evaluate(model, val_data, cfg)
+                    val_loss = evaluate(model, val_data, cfg,
+                                        loss_fn=loss_fn, batch_fn=batch_fn)
                     print(f"  val_loss={val_loss:.4f}")
                     if val_loss < best_val_loss and save_path:
                         best_val_loss = val_loss
                         from metalgrad.finetune.lora import save_lora
                         save_lora(model, save_path)
+                        saved = True
                         print(f"  saved best checkpoint → {save_path}")
 
             n_batches += 1
 
     elapsed = time.time() - t0
     print(f"SFT done: {global_step} steps in {elapsed:.1f}s")
+    if save_path and not saved and global_step > 0:
+        # no validation save happened: keep the final adapters, or the
+        # run would end with nothing on disk
+        from metalgrad.finetune.lora import save_lora
+        save_lora(model, save_path)
+        print(f"  saved final adapters → {save_path}")
     return global_step
 
 
-def evaluate(model: nn.Module, val_data: list[dict], cfg: SFTConfig) -> float:
-    """Compute validation loss."""
-    from metalgrad.finetune.data import batch_iterator
+def evaluate(model: nn.Module, val_data: list[dict], cfg: SFTConfig,
+             *, loss_fn=None, batch_fn=None) -> float:
+    """Compute validation loss (mean over batches)."""
+    loss_fn = default_loss if loss_fn is None else loss_fn
+    batch_fn = _default_batches(cfg) if batch_fn is None else batch_fn
 
     total_loss = 0.0
     n = 0
-    for batch in batch_iterator(val_data, cfg.batch_size, shuffle=False, seed=0):
-        loss = cross_entropy(model(batch["input_ids"]), batch["labels"],
-                             ignore_index=IGNORE_INDEX)
+    for batch in batch_fn(val_data, 0, shuffle=False):
+        loss = loss_fn(model, batch)
         mx.eval(loss)
         total_loss += float(loss)
         n += 1

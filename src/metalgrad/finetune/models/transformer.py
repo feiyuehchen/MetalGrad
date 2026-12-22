@@ -1,7 +1,17 @@
 """Generic decoder-only transformer using metalgrad ops.
 
 Works for Llama, Qwen2, DeepSeek-Coder, and any model that follows
-the standard (GQA + RoPE + SwiGLU + RMSNorm) architecture.
+the standard (GQA + RoPE + SwiGLU + RMSNorm) architecture. Two config
+switches cover the block variants used by the other model files:
+
+  - ``qk_norm``: RMSNorm over the head dimension of q and k before RoPE
+    (the Qwen3-TTS talker and code predictor).
+  - ``sandwich_norm``: a second RMSNorm on each sub-layer's output,
+    before the residual add (Ouro).
+
+A block's norm weights may carry a leading loop axis, shape
+``(n_loops, hidden)``; the row is picked by ``block._loop``. This is
+how a weight-shared (looped) block keeps one norm per loop.
 """
 from __future__ import annotations
 
@@ -9,6 +19,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from metalgrad.ops import rms_norm, attention, swiglu, rope_standard, rope_llama3
+from metalgrad.finetune.lora import loop_aware_modules, set_loop
 from .config import ModelConfig
 
 
@@ -24,6 +35,12 @@ class Attention(nn.Module):
         self.k_proj = nn.Linear(cfg.hidden_size, cfg.num_key_value_heads * cfg.head_dim, bias=cfg.attention_bias)
         self.v_proj = nn.Linear(cfg.hidden_size, cfg.num_key_value_heads * cfg.head_dim, bias=cfg.attention_bias)
         self.o_proj = nn.Linear(cfg.num_attention_heads * cfg.head_dim, cfg.hidden_size, bias=False)
+
+        self._qk_norm = cfg.qk_norm
+        self._eps = cfg.rms_norm_eps
+        if cfg.qk_norm:
+            self.q_norm_weight = mx.ones(cfg.head_dim)
+            self.k_norm_weight = mx.ones(cfg.head_dim)
 
         self._rope_fn = self._make_rope_fn(cfg)
 
@@ -47,8 +64,13 @@ class Attention(nn.Module):
 
     def __call__(self, x: mx.array, mask: mx.array | None = None, offset: int = 0):
         B, T, _ = x.shape
-        q = self.q_proj(x).reshape(B, T, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
-        k = self.k_proj(x).reshape(B, T, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+        q = self.q_proj(x).reshape(B, T, self.n_heads, self.head_dim)
+        k = self.k_proj(x).reshape(B, T, self.n_kv_heads, self.head_dim)
+        if self._qk_norm:
+            q = rms_norm(q, self.q_norm_weight, self._eps)
+            k = rms_norm(k, self.k_norm_weight, self._eps)
+        q = q.transpose(0, 2, 1, 3)
+        k = k.transpose(0, 2, 1, 3)
         v = self.v_proj(x).reshape(B, T, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
 
         q = self._rope_fn(q, offset)
@@ -82,14 +104,29 @@ class TransformerBlock(nn.Module):
         self.mlp = MLP(cfg)
         self.input_layernorm_weight = mx.ones(cfg.hidden_size)
         self.post_attention_layernorm_weight = mx.ones(cfg.hidden_size)
+        self._sandwich = cfg.sandwich_norm
+        if cfg.sandwich_norm:
+            self.input_layernorm_2_weight = mx.ones(cfg.hidden_size)
+            self.post_attention_layernorm_2_weight = mx.ones(cfg.hidden_size)
         self._eps = cfg.rms_norm_eps
+        # which row of a (n_loops, hidden) norm weight to use; set by
+        # the looped model before each pass, ignored for 1-D weights
+        self._loop = 0
+
+    def _norm(self, x: mx.array, weight: mx.array) -> mx.array:
+        if weight.ndim == 2:
+            weight = weight[self._loop]
+        return rms_norm(x, weight, self._eps)
 
     def __call__(self, x: mx.array, mask: mx.array | None = None, offset: int = 0):
-        h = x + self.self_attn(
-            rms_norm(x, self.input_layernorm_weight, self._eps), mask, offset)
-        out = h + self.mlp(
-            rms_norm(h, self.post_attention_layernorm_weight, self._eps))
-        return out
+        a = self.self_attn(self._norm(x, self.input_layernorm_weight), mask, offset)
+        if self._sandwich:
+            a = self._norm(a, self.input_layernorm_2_weight)
+        h = x + a
+        m = self.mlp(self._norm(h, self.post_attention_layernorm_weight))
+        if self._sandwich:
+            m = self._norm(m, self.post_attention_layernorm_2_weight)
+        return h + m
 
 
 def _checkpointed_block(layer: TransformerBlock, h: mx.array,
@@ -98,17 +135,47 @@ def _checkpointed_block(layer: TransformerBlock, h: mx.array,
 
     The trainable parameters go in as an explicit argument so their
     gradients flow through the checkpoint boundary (a closed-over
-    parameter would be a constant to it)."""
+    parameter would be a constant to it).
+
+    The backward pass calls ``inner`` a second time, long after the
+    forward. Anything it reads from Python state must therefore be
+    pinned here: the loop index of a weight-shared block has moved on to
+    the last loop by then, and replaying loop 0 with it would send that
+    loop's gradient to the wrong adapter."""
+    aware = loop_aware_modules(layer)
+    loop = layer._loop
+
     if mask is None:
         def inner(params, h):
             layer.update(params)
+            set_loop(aware, loop)
             return layer(h, None, offset)
         return mx.checkpoint(inner)(layer.trainable_parameters(), h)
 
     def inner(params, h, mask):
         layer.update(params)
+        set_loop(aware, loop)
         return layer(h, mask, offset)
     return mx.checkpoint(inner)(layer.trainable_parameters(), h, mask)
+
+
+def causal_mask(h: mx.array) -> mx.array | None:
+    """Additive causal mask for embeddings (B, T, hidden); None when T == 1."""
+    T = h.shape[1]
+    if T <= 1:
+        return None
+    return nn.MultiHeadAttention.create_additive_causal_mask(T).astype(h.dtype)
+
+
+def run_blocks(layers, h: mx.array, mask: mx.array | None, offset: int = 0,
+               checkpoint: bool = False) -> mx.array:
+    """Apply a list of blocks in order, each under `mx.checkpoint` if asked."""
+    for layer in layers:
+        if checkpoint:
+            h = _checkpointed_block(layer, h, mask, offset)
+        else:
+            h = layer(h, mask, offset)
+    return h
 
 
 class CausalLM(nn.Module):
@@ -139,19 +206,17 @@ class CausalLM(nn.Module):
     ) -> mx.array:
         """Run the transformer trunk and return the final hidden states
         (after the output norm, before lm_head). (B, T, hidden_size)."""
-        h = self.embed_tokens(input_ids)
+        return self.hidden_from_embeds(self.embed_tokens(input_ids), mask, offset)
 
-        if mask is None and input_ids.shape[1] > 1:
-            T = input_ids.shape[1]
-            mask = nn.MultiHeadAttention.create_additive_causal_mask(T)
-            mask = mask.astype(h.dtype)
-
-        for layer in self.layers:
-            if self.gradient_checkpointing:
-                h = _checkpointed_block(layer, h, mask, offset)
-            else:
-                h = layer(h, mask, offset)
-
+    def hidden_from_embeds(
+        self,
+        h: mx.array,
+        mask: mx.array | None = None,
+        offset: int = 0,
+    ) -> mx.array:
+        """Same as `hidden_states`, from input embeddings (B, T, hidden)."""
+        mask = causal_mask(h) if mask is None else mask
+        h = run_blocks(self.layers, h, mask, offset, self.gradient_checkpointing)
         return rms_norm(h, self.norm_weight, self._eps)
 
     def logits_from_hidden(self, h: mx.array) -> mx.array:
