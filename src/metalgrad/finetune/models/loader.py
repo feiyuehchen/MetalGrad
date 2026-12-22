@@ -1,6 +1,7 @@
 """Load HuggingFace model weights into our CausalLM."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import mlx.core as mx
@@ -16,10 +17,8 @@ def _resolve_model_path(model_name_or_path: str) -> Path:
     if p.exists() and (p / "config.json").exists():
         return p
 
-    # Check HuggingFace cache
-    cache_dir = Path.home() / ".cache" / "huggingface" / "hub"
-    repo_dir = cache_dir / f"models--{model_name_or_path.replace('/', '--')}"
-    if repo_dir.exists():
+    for cache_dir in _hf_cache_dirs():
+        repo_dir = cache_dir / f"models--{model_name_or_path.replace('/', '--')}"
         snapshots = repo_dir / "snapshots"
         if snapshots.exists():
             for snap in sorted(snapshots.iterdir(), reverse=True):
@@ -30,6 +29,18 @@ def _resolve_model_path(model_name_or_path: str) -> Path:
         f"Model '{model_name_or_path}' not found locally.\n"
         f"Download with: huggingface-cli download {model_name_or_path}"
     )
+
+
+def _hf_cache_dirs() -> list[Path]:
+    """Hub cache locations in huggingface_hub's own order of precedence:
+    HF_HUB_CACHE, then HF_HOME/hub, then ~/.cache/huggingface/hub."""
+    dirs = []
+    if os.environ.get("HF_HUB_CACHE"):
+        dirs.append(Path(os.environ["HF_HUB_CACHE"]).expanduser())
+    if os.environ.get("HF_HOME"):
+        dirs.append(Path(os.environ["HF_HOME"]).expanduser() / "hub")
+    dirs.append(Path.home() / ".cache" / "huggingface" / "hub")
+    return dirs
 
 
 def _hf_key_to_our_key(hf_key: str) -> str:

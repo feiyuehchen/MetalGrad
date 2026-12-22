@@ -6,6 +6,11 @@ from typing import Iterator
 import mlx.core as mx
 import numpy as np
 
+# Label value for padded positions. Every loss in this package passes it
+# as `ignore_index`, so padding adds no loss and no gradient. Token id 0
+# is a real token in most vocabularies and cannot serve as the marker.
+IGNORE_INDEX = -100
+
 
 def load_tokenizer(model_name_or_path: str):
     """Load a HuggingFace tokenizer."""
@@ -119,7 +124,11 @@ def batch_iterator(
     shuffle: bool = True,
     seed: int = 42,
 ) -> Iterator[dict[str, mx.array]]:
-    """Yield padded batches from a list of tokenized samples."""
+    """Yield padded batches from a list of tokenized samples.
+
+    Keys ending in ``labels`` are padded with ``IGNORE_INDEX``; every
+    other key (token ids) with 0.
+    """
     rng = np.random.default_rng(seed)
     indices = np.arange(len(samples))
     if shuffle:
@@ -138,7 +147,8 @@ def batch_iterator(
             for s in seqs:
                 s = s[:max_len]
                 if s.shape[0] < max_len:
-                    pad = mx.zeros(max_len - s.shape[0], dtype=s.dtype)
+                    pad_value = IGNORE_INDEX if key.endswith("labels") else 0
+                    pad = mx.full((max_len - s.shape[0],), pad_value, dtype=s.dtype)
                     s = mx.concatenate([s, pad])
                 padded.append(s)
             result[key] = mx.stack(padded)

@@ -9,7 +9,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.utils
 
-from metalgrad.ops import cross_entropy_per_token, clip_grad_norm, adamw_step
+from metalgrad.ops import cross_entropy, clip_grad_norm, adamw_step
+from metalgrad.finetune.data import IGNORE_INDEX
 from metalgrad.finetune.memory import log_memory, clear_cache
 
 
@@ -70,6 +71,9 @@ def train_sft(
 
     from metalgrad.finetune.data import batch_iterator
 
+    if hasattr(model, "gradient_checkpointing"):
+        model.gradient_checkpointing = cfg.gradient_checkpointing
+
     opt_state = _init_optimizer_state(model)
     total_steps = (len(train_data) // cfg.batch_size) * cfg.epochs // cfg.gradient_accumulation
 
@@ -77,12 +81,9 @@ def train_sft(
           f"lr={cfg.lr}, batch={cfg.batch_size}, seq={cfg.seq_len}")
 
     def loss_fn(model, input_ids, labels):
-        logits = model(input_ids)
-        B, T, V = logits.shape
-        mask = (labels != 0).reshape(B * T).astype(logits.dtype)  # ignore padding (id 0)
-        per_tok = cross_entropy_per_token(logits.reshape(B * T, V), labels.reshape(B * T))
-        # masked mean: padded positions contribute neither loss nor gradient
-        return mx.sum(per_tok * mask) / mx.maximum(mask.sum(), 1.0)
+        # mean over real tokens: padded labels (IGNORE_INDEX) add neither
+        # loss nor gradient, and do not count in the denominator
+        return cross_entropy(model(input_ids), labels, ignore_index=IGNORE_INDEX)
 
     loss_and_grad = nn.value_and_grad(model, loss_fn)
 
@@ -171,12 +172,8 @@ def evaluate(model: nn.Module, val_data: list[dict], cfg: SFTConfig) -> float:
     total_loss = 0.0
     n = 0
     for batch in batch_iterator(val_data, cfg.batch_size, shuffle=False, seed=0):
-        logits = model(batch["input_ids"])
-        B, T, V = logits.shape
-        labels = batch["labels"]
-        mask = (labels != 0).reshape(B * T).astype(logits.dtype)
-        per_tok = cross_entropy_per_token(logits.reshape(B * T, V), labels.reshape(B * T))
-        loss = mx.sum(per_tok * mask) / mx.maximum(mask.sum(), 1.0)
+        loss = cross_entropy(model(batch["input_ids"]), batch["labels"],
+                             ignore_index=IGNORE_INDEX)
         mx.eval(loss)
         total_loss += float(loss)
         n += 1

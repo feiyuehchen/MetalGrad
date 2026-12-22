@@ -92,6 +92,25 @@ class TransformerBlock(nn.Module):
         return out
 
 
+def _checkpointed_block(layer: TransformerBlock, h: mx.array,
+                        mask: mx.array | None, offset: int) -> mx.array:
+    """Run one block under `mx.checkpoint`.
+
+    The trainable parameters go in as an explicit argument so their
+    gradients flow through the checkpoint boundary (a closed-over
+    parameter would be a constant to it)."""
+    if mask is None:
+        def inner(params, h):
+            layer.update(params)
+            return layer(h, None, offset)
+        return mx.checkpoint(inner)(layer.trainable_parameters(), h)
+
+    def inner(params, h, mask):
+        layer.update(params)
+        return layer(h, mask, offset)
+    return mx.checkpoint(inner)(layer.trainable_parameters(), h, mask)
+
+
 class CausalLM(nn.Module):
     """Decoder-only LM with metalgrad-accelerated ops."""
 
@@ -102,6 +121,10 @@ class CausalLM(nn.Module):
         self.layers = [TransformerBlock(cfg) for _ in range(cfg.num_hidden_layers)]
         self.norm_weight = mx.ones(cfg.hidden_size)
         self._eps = cfg.rms_norm_eps
+        # When True, each block runs under mx.checkpoint: the backward
+        # recomputes the block's activations from its input instead of
+        # keeping them, trading one extra block forward for memory.
+        self.gradient_checkpointing = False
 
         if not cfg.tie_word_embeddings:
             self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
@@ -124,7 +147,10 @@ class CausalLM(nn.Module):
             mask = mask.astype(h.dtype)
 
         for layer in self.layers:
-            h = layer(h, mask, offset)
+            if self.gradient_checkpointing:
+                h = _checkpointed_block(layer, h, mask, offset)
+            else:
+                h = layer(h, mask, offset)
 
         return rms_norm(h, self.norm_weight, self._eps)
 

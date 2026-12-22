@@ -181,6 +181,8 @@ def save_lora(model: nn.Module, path: str | Path):
     for name, value in mlx.utils.tree_flatten(model.parameters()):
         if "lora_a" in name or "lora_b" in name:
             weights[name] = value
+    # create the directory: a missing `outputs/` must not cost a finished run
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
     mx.savez(str(path), **weights)
 
 

@@ -19,6 +19,7 @@ import mlx.nn as nn
 import mlx.utils
 
 from metalgrad.ops import cross_entropy_per_token, log_sigmoid, clip_grad_norm, adamw_step
+from metalgrad.finetune.data import IGNORE_INDEX
 from metalgrad.finetune.memory import log_memory, clear_cache
 
 
@@ -36,22 +37,20 @@ class DPOConfig:
 
 
 def compute_log_probs(model: nn.Module, input_ids: mx.array, labels: mx.array) -> mx.array:
-    """Compute sum of per-token log-probabilities for a sequence.
+    """Compute the sum of per-token log-probabilities of each sequence.
 
-    Returns a scalar: sum_t log P(labels_t | input_ids_<=t).
+    Returns (B,): sum_t log P(labels_t | input_ids_<=t).
     Uses metalgrad's fused cross_entropy_per_token (online softmax,
     no materialized softmax tensor).
     """
     # input_ids / labels arrive already next-token aligned from data.py
     # (ids = tokens[:-1], labels = tokens[1:]), so logits[:, t] predicts
     # labels[:, t] directly — do NOT shift again here (matches SFT/PPO).
-    logits = model(input_ids)
-    B, T, V = logits.shape
+    # Padded label positions (IGNORE_INDEX) add 0, so a sequence scores
+    # the same alone and inside a padded batch.
     per_token_loss = cross_entropy_per_token(
-        logits.reshape(B * T, V),
-        labels.reshape(B * T),
-    )
-    return -mx.sum(per_token_loss.reshape(B, T), axis=-1)
+        model(input_ids), labels, ignore_index=IGNORE_INDEX)
+    return -mx.sum(per_token_loss, axis=-1)
 
 
 def dpo_loss(

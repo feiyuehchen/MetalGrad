@@ -45,10 +45,10 @@ def estimate_training_memory_mb(
     lora_mb = lora_param_count * 2 / 1e6  # fp16
     optimizer_mb = lora_param_count * 2 * 2 / 1e6  # m + v in fp16
     activation_mb = batch_size * seq_len * hidden_dim * num_layers * 2 / 1e6
-    # NOTE: gradient checkpointing is not yet wired into the transformer forward
-    # (no mx.checkpoint), so we do NOT discount activations for it — assuming a
-    # ~65% saving here would make this pre-flight under-protect. Re-enable once
-    # checkpointing is actually implemented.
+    # Gradient checkpointing (CausalLM.gradient_checkpointing) lowers the
+    # activation peak: 28-36 % of the whole step's peak on a 12-layer toy
+    # model (M3 Pro, B=2, T=512). That is one small model, not a constant,
+    # so this pre-flight takes no discount and stays on the safe side.
     _ = gradient_checkpointing
     kv_cache_mb = batch_size * seq_len * hidden_dim * num_layers * 2 * 2 / 1e6
     total = model_mb + lora_mb + optimizer_mb + activation_mb + kv_cache_mb
