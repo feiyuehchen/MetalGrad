@@ -561,11 +561,47 @@ What was changed after the first version, component by component:
 | backward to the table | allocating and zero-filling a gradient the size of the table (8.2 ms of 8.6 ms; 41 GB at Qwen4's size) | train a `delta` over the touched rows, merge once at the end | 4.3× here, and independent of the table size |
 | measurement | min of 8, variant by variant, moved 2× between runs at these sub-millisecond sizes | interleaved variants, min of 30, floor reported | the first version's "top-k is 0.4–0.7×" was partly this noise |
 
+### MoE expert dispatch and decoding in steps
+
+```python
+from metalgrad.ops import moe_dispatch
+weights, experts = topk_router(x @ router_weight.T, 8, norm=True)
+y = moe_dispatch(x, experts, weights, gate_up, down)     # (tokens, hidden)
+
+rows = ngram_ids(new_tokens, spec, context=previous_two_tokens)   # generation
+```
+
+- **`moe_dispatch`** runs each token through its routed experts only.
+  The (token, expert) pairs are bucketed by expert into one padded
+  (experts, capacity, hidden) batch and go through two batched matmuls,
+  instead of one pair of matmuls per expert. The padding is the routing
+  imbalance: 1.62× the needed rows for 512 tokens under random routing.
+  `impl="dense"` (every expert on every token) is the reference.
+- Router + dispatch + shared expert reproduce `transformers`'
+  `Qwen4MoeTextSparseMoeBlock` on a 32-expert configuration: largest
+  difference 7.6e-6 on a scale of 27.
+- **`context=`** on `ngram_ids` / `ngram_embedding` gives the ids of a
+  continuation as if the whole sequence had been hashed, which is what
+  the reference keeps a token cache for.
+
+`scripts/bench_moe.py` (same machine; 256 experts, 8 per token, fp16,
+512 tokens, at half of Qwen4's width: hidden 1024, expert width 256;
+interleaved, min of 10, ms):
+
+| | bucketed | loop over experts | |
+|---|---|---|---|
+| forward | 5.8 | 29.6 | 5.1× |
+| forward + gradient to the input | 11.0 | 55.8 | 5.1× |
+
+The real width (hidden 2048, 1.6 GB of expert weights) was not measured:
+the one attempt was started with 7 % of memory free and had to be
+stopped, and the script now refuses to start below 15 %.
+
 Not done: the router at 256 entries sits at about 4× the floor in both
-implementations, so a different algorithm (not a faster kernel of the
-same kind) would be needed to move it; the decode-time token cache and
-packed-sequence boundaries of the reference n-gram layer; MoE expert
-dispatch and the indexer's key compression.
+top-k implementations, so a different algorithm (not a faster kernel of
+the same kind) would be needed to move it; packed-sequence boundaries of
+the reference n-gram layer; the indexer's key compression and group
+selection; a Metal kernel for the dispatch itself (it is two MLX matmuls).
 
 ## Higher-level convenience APIs
 
@@ -625,7 +661,7 @@ gradcheck(lambda x, w: mx.sum(my_op(x, w) ** 2), [x, w], rtol=5e-2)
 vjp_check(my_op, my_op_mx, [x, w], rtol=1e-5)
 ```
 
-`uv run pytest` runs 163 tests in about 4 s:
+`uv run pytest` runs 169 tests in a few seconds:
 
 | file | covers |
 |---|---|
@@ -635,6 +671,7 @@ vjp_check(my_op, my_op_mx, [x, w], rtol=1e-5)
 | `tests/test_finetune.py` | LoRA / QLoRA, padding, SFT, DPO, PPO, gradient checkpointing, weight loader, on a random 2-layer model |
 | `tests/test_rope.py` | every RoPE variant against a NumPy rotation, offsets, half precision |
 | `tests/test_topk_ngram.py` | both top-k implementations and the n-gram hash against NumPy, `eos` boundaries, gradients, the Qwen4-35B constants |
+| `tests/test_moe.py` | bucketed MoE dispatch against the dense reference (values, all four gradients, skewed routing), n-gram hashing in steps |
 | `tests/test_looped.py` | `loopify` (exact at full rank, against an unrolled reference), per-loop adapters, checkpointing, Ouro-style exit gate and loader, quantized base, training |
 | `tests/test_tts.py` | Qwen3-TTS layout and label alignment, causality of both transformers, checkpoint round trip, LoRA training, merge and export |
 

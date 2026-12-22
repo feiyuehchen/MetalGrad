@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
+### Added
+- `ops.moe_dispatch`: sparse MoE expert dispatch by bucketing the
+  (token, expert) pairs into one padded batch; 5.1x over a per-expert
+  loop (256 experts, 8 per token, 512 tokens, half of Qwen4's width).
+  With `topk_router` and a shared expert it matches `transformers`'
+  `Qwen4MoeTextSparseMoeBlock` to 7.6e-6
+- `ngram_ids(..., context=)` / `ngram_embedding(..., context=)`: hashing
+  a continuation given the previous tokens (decoding in steps)
+- `scripts/bench_moe.py` (refuses to start below 15 % free memory),
+  `tests/test_moe.py`
+
 ## [0.4.1] - 2026-12-23
 
 Each Qwen4 component profiled and reworked (M3 Pro, interleaved min of 30).

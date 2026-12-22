@@ -24,8 +24,9 @@ sizes allow) and the fused lookup inside `ngram_embedding` (hash + copy of
 the row in one pass, no index tensor). The backward of the lookup is a
 scatter-add of the cotangent into the table through `mx` indexing.
 
-Not covered: the decode-time token cache and packed-sequence boundaries
-(``seq_idx``) of the reference; pass whole sequences.
+Decoding in steps: pass the previous ``ngram_size - 1`` tokens as
+``context``. Not covered: packed-sequence boundaries (``seq_idx``) of the
+reference.
 """
 from __future__ import annotations
 
@@ -208,8 +209,17 @@ def _small(spec: NGramHash) -> bool:
     return max(spec.head_sizes) <= _SMALL_P_MAX
 
 
-def ngram_ids(input_ids: mx.array, spec: NGramHash) -> mx.array:
-    """Table rows of every position and head: ``(B, T) -> (B, T, heads)`` int32."""
+def ngram_ids(input_ids: mx.array, spec: NGramHash,
+              context: mx.array | None = None) -> mx.array:
+    """Table rows of every position and head: ``(B, T) -> (B, T, heads)`` int32.
+
+    ``context`` (B, C) holds the tokens that came just before
+    ``input_ids`` (C >= ngram_size - 1 gives the full history), for
+    decoding in steps: the result is that of the whole sequence, for the
+    last T positions. Without it the sequence starts at position 0."""
+    if context is not None:
+        full = mx.concatenate([context.astype(mx.int32), input_ids.astype(mx.int32)], axis=1)
+        return ngram_ids(full, spec)[:, context.shape[1]:]
     b, t = input_ids.shape
     ids = input_ids.astype(mx.int32).reshape(-1)
     orders = spec.ngram_size - 1
@@ -260,7 +270,7 @@ def _lookup_metal(input_ids: mx.array, table: mx.array, spec: NGramHash) -> mx.a
 
 
 def ngram_embedding(input_ids: mx.array, table: mx.array, spec: NGramHash,
-                    *, impl: str = "gather") -> mx.array:
+                    *, impl: str = "gather", context: mx.array | None = None) -> mx.array:
     """``(B, T)`` token ids -> ``(B, T, heads * dim)`` concatenated rows
     of ``table`` (``(rows, dim)``, ``rows >= spec.total_rows``).
 
@@ -268,12 +278,12 @@ def ngram_embedding(input_ids: mx.array, table: mx.array, spec: NGramHash,
     impl="fused": hash and row copy in one kernel, no index tensor; its
         backward scatters the cotangent into the table.
     Both give the same values and the same gradient with respect to
-    ``table``.
+    ``table``. ``context``: see `ngram_ids` (always the gather path).
     """
     if table.shape[0] < spec.total_rows:
         raise ValueError(f"table has {table.shape[0]} rows, the hash needs {spec.total_rows}")
-    if impl == "gather":
-        idx = mx.stop_gradient(ngram_ids(input_ids, spec))
+    if impl == "gather" or (impl == "fused" and context is not None):
+        idx = mx.stop_gradient(ngram_ids(input_ids, spec, context))
         b, t, h = idx.shape
         return table[idx].reshape(b, t, h * table.shape[1])
     if impl != "fused":
